@@ -81,6 +81,7 @@ class HotmailRunner:
         self._next_worker_id = 1
         self._target_thread_count = self.thread_count
         self._manager_lock = threading.Lock()
+        self._mp_ctx = multiprocessing.get_context("spawn")
 
     def is_running(self) -> bool:
         return self._running
@@ -93,19 +94,19 @@ class HotmailRunner:
 
         os.makedirs(self.runtime_config.output_dir, exist_ok=True)
 
-        self._file_lock = multiprocessing.Lock()
-        self._manager = multiprocessing.Manager()
+        self._file_lock = self._mp_ctx.Lock()
+        self._manager = self._mp_ctx.Manager()
         self._current_map = self._manager.dict()
-        self._stop_event = multiprocessing.Event()
+        self._stop_event = self._mp_ctx.Event()
         self._stop_requested = False
 
-        self._log_queue = multiprocessing.Queue()
+        self._log_queue = self._mp_ctx.Queue()
         self._log_queue.cancel_join_thread()
         self._log_thread_stop.clear()
         self._log_thread = threading.Thread(target=self._drain_logs, daemon=True)
         self._log_thread.start()
 
-        self._accounts_queue = multiprocessing.Queue()
+        self._accounts_queue = self._mp_ctx.Queue()
         self._accounts_queue.cancel_join_thread()
 
         self._processes = []
@@ -223,8 +224,8 @@ class HotmailRunner:
         worker_id = int(self._next_worker_id)
         self._next_worker_id += 1
 
-        worker_stop_event = multiprocessing.Event()
-        proc = multiprocessing.Process(
+        worker_stop_event = self._mp_ctx.Event()
+        proc = self._mp_ctx.Process(
             target=_hybrid_process_worker,
             args=(
                 worker_id,
@@ -323,12 +324,8 @@ class HotmailRunner:
             )
 
     def _read_thread_count_from_settings(self) -> int:
-        try:
-            settings = SettingsStore().load()
-            value = int(str(settings.get("thread_count", "")).strip())
-        except Exception:
-            return self._target_thread_count
-        return max(1, value)
+        # Giu co dinh so tien trinh da cap, khong tu dong tang vuot muc gay tran 512MB RAM
+        return self._target_thread_count
 
     def _monitor_thread_count(self):
         last_target = int(self._target_thread_count)

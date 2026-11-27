@@ -187,36 +187,34 @@ class WorkerCheckService:
                     "total_pending": total_pending,
                 }
 
-            self._state = "running"
-            self._last_error = ""
-            self._harvested_emails.clear()
-            self._clear_runner_output_dir()
-
-            pending_all = self.outbox.load_pending_accounts()
-            self._total_accounts = len(pending_all)
-
-            accounts_file = os.path.join(DATA_DIR, "current_batch.txt")
-            with open(accounts_file, "w", encoding="utf-8") as f:
-                f.write("\n".join(pending_all) + "\n")
-
-            if use_proxy:
-                self._rotator = InternalProxyRotator(
-                    start_port=20000,
-                    port_count=20,
-                    upstream_proxies=clean_proxies,
-                )
-                self._rotator.start()
-                effective_proxies = self._rotator.get_proxy_list()
-            else:
-                self._rotator = None
-                effective_proxies = []
-
-            proxy_file = os.path.join(DATA_DIR, "current_proxies.txt")
-            with open(proxy_file, "w", encoding="utf-8") as f:
-                if effective_proxies:
-                    f.write("\n".join(effective_proxies) + "\n")
-
             try:
+                self._last_error = ""
+                self._harvested_emails.clear()
+                self._clear_runner_output_dir()
+
+                pending_all = self.outbox.load_pending_accounts()
+                self._total_accounts = len(pending_all)
+
+                accounts_file = os.path.join(DATA_DIR, "current_batch.txt")
+                with open(accounts_file, "w", encoding="utf-8") as f:
+                    f.write("\n".join(pending_all) + "\n")
+
+                if use_proxy:
+                    self._rotator = InternalProxyRotator(
+                        start_port=20000,
+                        port_count=20,
+                        upstream_proxies=clean_proxies,
+                    )
+                    effective_proxies = self._rotator.start() or list(self._rotator.proxies)
+                else:
+                    self._rotator = None
+                    effective_proxies = []
+
+                proxy_file = os.path.join(DATA_DIR, "current_proxies.txt")
+                with open(proxy_file, "w", encoding="utf-8") as f:
+                    if effective_proxies:
+                        f.write("\n".join(effective_proxies) + "\n")
+
                 runtime_cfg = RuntimeConfig(
                     accounts_file=accounts_file,
                     proxy_file=proxy_file,
@@ -235,9 +233,11 @@ class WorkerCheckService:
                     log=self._on_runner_log,
                     threads_per_process=threads_per_proc,
                 )
+                self._state = "running"
                 self._worker_thread = threading.Thread(target=self._run_loop, daemon=True)
                 self._worker_thread.start()
             except Exception as exc:
+                logger.exception("Loi khoi chay start_task: %s", exc)
                 self._state = "error"
                 self._last_error = str(exc)
                 if self._rotator is not None:
@@ -255,8 +255,7 @@ class WorkerCheckService:
             }
 
     def _on_runner_log(self, msg: str) -> None:
-        if msg.startswith(("ERROR|", "WARN|")) or "[ERR]" in msg or "[WARN]" in msg:
-            logger.info("[Runner] %s", msg)
+        logger.info("[Runner] %s", msg)
 
     def _clear_runner_output_dir(self) -> None:
         if os.path.exists(RUNNER_OUTPUT_DIR):

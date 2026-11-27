@@ -88,7 +88,7 @@ def request_use_password(session, client_id, contextid, opid, bk, uaid, email, m
         'Connection': 'keep-alive',
     }
     try:
-        response = session.get(url, headers=headers, allow_redirects=True)
+        response = session.get(url, headers=headers, allow_redirects=True, timeout=15)
         if response.status_code == 200:
             ppft = extract_ppft(response.text)
             sclient_id = extract_client_id(response.text)
@@ -106,7 +106,7 @@ def request_url_login(session, url_login):
         'Connection': 'keep-alive',
     }
     try:
-        response = session.get(url, headers=headers, allow_redirects=True)
+        response = session.get(url, headers=headers, allow_redirects=True, timeout=15)
         if response.status_code == 200:
             mkt, client_id, contextid, opid, bk, uaid, pid, lc = extract_ms_login_params(response.text)
             return mkt, client_id, contextid, opid, bk, uaid, pid, lc
@@ -143,7 +143,7 @@ def request_login(session, client_id, contextid, opid, bk, uaid, pid, ppft, emai
         "passwd": password,
     }
     try:
-        response = session.post(url, headers=headers, data=data, allow_redirects=True)
+        response = session.post(url, headers=headers, data=data, allow_redirects=True, timeout=15)
         # with open(f"response/response_{email}.html", "w", encoding="utf-8") as f:
         #     f.write("===== STATUS CODE =====\n")
         #     f.write(str(response.status_code) + "\n\n")
