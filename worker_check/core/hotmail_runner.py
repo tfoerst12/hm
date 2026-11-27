@@ -119,7 +119,8 @@ class HotmailRunner:
         accounts = self._load_accounts()
         for item in accounts:
             self._accounts_queue.put(item)
-        for _ in range(self.thread_count):
+        total_worker_threads = self.thread_count * self.threads_per_process
+        for _ in range(total_worker_threads):
             self._accounts_queue.put(None)
 
         self._running = True

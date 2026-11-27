@@ -255,7 +255,7 @@ class WorkerCheckService:
             }
 
     def _on_runner_log(self, msg: str) -> None:
-        if "[ERR]" in msg or "[WARN]" in msg:
+        if msg.startswith(("ERROR|", "WARN|")) or "[ERR]" in msg or "[WARN]" in msg:
             logger.info("[Runner] %s", msg)
 
     def _clear_runner_output_dir(self) -> None:
@@ -355,7 +355,11 @@ class WorkerCheckService:
                 self._runner.start()
                 while self._runner.is_running() and not self.stop_event.is_set():
                     self._harvest_runner_outputs()
+                    self._runner._sync_process_records()
+                    if all(not p.is_alive() for p in self._runner._processes):
+                        break
                     time.sleep(2.0)
+                self._runner.wait()
 
             self._harvest_runner_outputs()
             with self._lock:
