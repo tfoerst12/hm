@@ -62,12 +62,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <tbody id="sBody"></tbody>
     </table>
   </div>
+
+  <div class="box">
+    <h2 id="pTitle">Proxy Server</h2>
+    <table>
+      <thead><tr><th>URL</th><th>Trạng thái</th><th>Sẵn sàng</th><th>Đã đổi IP</th></tr></thead>
+      <tbody id="pBody"></tbody>
+    </table>
+  </div>
 </div>
 
 <script>
 function stateClass(st) {
   if (st === 'RUNNING') return 'st-run';
-  if (st === 'IDLE' || st === 'COMPLETED') return 'st-ok';
+  if (st === 'IDLE' || st === 'COMPLETED' || st === 'READY') return 'st-ok';
   if (st.indexOf('LƯU LƯỢNG') >= 0) return 'st-warn';
   return 'st-err';
 }
@@ -93,8 +101,10 @@ function applyData(d) {
   document.getElementById('sOutbox').textContent = st.outbox_to_client || 0;
   document.getElementById('wTitle').textContent = 'Worker Check: ' + (d.online_workers || 0) + '/' + (d.total_workers || 0) + ' Online';
   document.getElementById('sTitle').textContent = 'Worker Service: ' + (d.online_services || 0) + '/' + (d.total_services || 0) + ' Online';
+  document.getElementById('pTitle').textContent = 'Proxy Server: ' + (d.online_proxies || 0) + '/' + (d.total_proxies || 0) + ' Online';
   renderRows('wBody', d.workers || []);
   renderRows('sBody', d.services || []);
+  renderRows('pBody', d.proxy_servers || []);
   document.getElementById('updated').textContent = 'Cập nhật lúc: ' + new Date().toLocaleTimeString();
 }
 async function loadStatus() {

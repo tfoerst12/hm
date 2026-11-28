@@ -1,0 +1,14 @@
+{
+  "provider": "nord",
+  "mode": "vpn",
+  "listen_host": "0.0.0.0",
+  "nord_username": "",
+  "nord_password": "",
+  "nord_base_port": 8001,
+  "nord_proxy_count": 100,
+  "nord_default_country": "US",
+  "lease_ttl_seconds": 120,
+  "expose_local_ports": false,
+  "manual_proxy_type": "static",
+  "manual_proxies": []
+}

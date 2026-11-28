@@ -37,6 +37,7 @@ CONFIG_DIR = os.path.join(BASE_DIR, "config")
 DATA_DIR = os.path.join(BASE_DIR, "data")
 WORKERS_FILE = os.path.join(CONFIG_DIR, "workers.json")
 SERVICES_FILE = os.path.join(CONFIG_DIR, "worker_service.json")
+PROXY_SERVERS_FILE = os.path.join(CONFIG_DIR, "proxy_servers.json")
 NORD_FILE = os.path.join(CONFIG_DIR, "nord.json")
 
 _ORCH: Optional[DockerManagerOrchestrator] = None
@@ -78,6 +79,64 @@ def _load_json_list(path: str) -> List[str]:
             return [str(u).strip() for u in data if str(u).strip()] if isinstance(data, list) else []
     except Exception:
         return []
+
+
+def _normalize_proxy_cfg_item(item: Any) -> Optional[Dict[str, Any]]:
+    if isinstance(item, dict):
+        u = str(item.get("url", "") or "").strip()
+        if not u:
+            return None
+        mode = str(item.get("mode", "vpn") or "vpn").strip().lower()
+        p_type = str(item.get("proxy_type", "static") or "static").strip().lower()
+        m_proxies = [str(x).strip() for x in (item.get("manual_proxies") or []) if str(x).strip()]
+        return {
+            "url": u,
+            "mode": "manual" if mode == "manual" else "vpn",
+            "proxy_type": "rotating" if p_type == "rotating" else "static",
+            "manual_proxies": m_proxies,
+            "nord_username": str(item.get("nord_username", "") or "").strip(),
+            "nord_password": str(item.get("nord_password", "") or "").strip(),
+        }
+    u = str(item or "").strip()
+    if not u:
+        return None
+    return {
+        "url": u,
+        "mode": "vpn",
+        "proxy_type": "static",
+        "manual_proxies": [],
+        "nord_username": "",
+        "nord_password": "",
+    }
+
+
+def _load_proxy_configs() -> List[Dict[str, Any]]:
+    if not os.path.exists(PROXY_SERVERS_FILE):
+        return []
+    try:
+        with open(PROXY_SERVERS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, list):
+            return []
+        out: List[Dict[str, Any]] = []
+        for item in data:
+            norm = _normalize_proxy_cfg_item(item)
+            if norm:
+                out.append(norm)
+        return out
+    except Exception:
+        return []
+
+
+def _save_proxy_configs(items: List[Any]) -> None:
+    os.makedirs(os.path.dirname(PROXY_SERVERS_FILE), exist_ok=True)
+    clean: List[Dict[str, Any]] = []
+    for item in items or []:
+        norm = _normalize_proxy_cfg_item(item)
+        if norm:
+            clean.append(norm)
+    with open(PROXY_SERVERS_FILE, "w", encoding="utf-8") as f:
+        json.dump(clean, f, indent=2, ensure_ascii=False)
 
 
 def _save_json_list(path: str, urls: List[str]) -> None:
@@ -125,9 +184,12 @@ class DockerManagerHandler(BaseHTTPRequestHandler):
             items = orch.ledger.pull_client_results(limit=500) if orch else []
             self._send_json(HTTPStatus.OK, {"success": True, "items": items})
         elif path == "/config/urls":
+            p_cfgs = _load_proxy_configs()
             self._send_json(HTTPStatus.OK, {
                 "workers": _load_json_list(WORKERS_FILE),
                 "worker_services": _load_json_list(SERVICES_FILE),
+                "proxy_servers": [c["url"] for c in p_cfgs],
+                "proxy_server_configs": p_cfgs,
             })
         elif path == "/config/nord":
             self._send_json(HTTPStatus.OK, {
@@ -172,6 +234,7 @@ class DockerManagerHandler(BaseHTTPRequestHandler):
             n_pass = str(body.get("nord_password", "")).strip()
             _save_nord_config(n_user, n_pass)
             orch.set_nord_credentials(n_user, n_pass)
+            orch.sync_nord_to_proxy_servers()
             orch.reset_error_workers()
             self._send_json(HTTPStatus.OK, {"success": True})
         elif path == "/push_results":
@@ -189,12 +252,18 @@ class DockerManagerHandler(BaseHTTPRequestHandler):
         elif path == "/config/urls":
             w_urls = body.get("workers", [])
             s_urls = body.get("worker_services", [])
+            p_cfgs = body.get("proxy_server_configs")
+            p_urls = p_cfgs if isinstance(p_cfgs, list) else body.get("proxy_servers")
             if isinstance(w_urls, list) and w_urls:
                 _save_json_list(WORKERS_FILE, w_urls)
                 orch.set_workers(w_urls)
             if isinstance(s_urls, list):
                 _save_json_list(SERVICES_FILE, s_urls)
                 orch.set_service_urls(s_urls)
+            if isinstance(p_urls, list):
+                _save_proxy_configs(p_urls)
+                orch.set_proxy_urls(p_urls)
+                orch.sync_nord_to_proxy_servers()
             self._send_json(HTTPStatus.OK, {"success": True})
         elif path == "/refresh_status":
             orch.refresh_all_statuses(timeout=12.0)
@@ -232,6 +301,7 @@ def main() -> None:
         worker_urls=_load_json_list(WORKERS_FILE),
         service_urls=_load_json_list(SERVICES_FILE),
         data_dir=DATA_DIR,
+        proxy_urls=_load_proxy_configs(),
     )
     nord_cfg = _load_nord_config()
     if nord_cfg.get("nord_username") or nord_cfg.get("nord_password"):

@@ -68,7 +68,7 @@ class ManagerApp:
             data_dir=DATA_DIR,
             proxies=self.settings.get("proxies", []),
             batch_size=int(self.settings.get("batch_size_per_worker", 500)),
-            thread_count=int(self.settings.get("thread_count", 5)),
+            thread_count=int(self.settings.get("thread_count", 10)),
             timeout_seconds=int(self.settings.get("timeout_seconds", 15)),
             use_proxy=bool(self.settings.get("use_proxy", True)),
             nord_username=str(self.settings.get("nord_username", "")),
@@ -156,7 +156,7 @@ class ManagerApp:
         self.settings = cfg
         self.orchestrator.set_output_dir(cfg.get("output_dir", ""))
         self.orchestrator.batch_size = int(cfg.get("batch_size_per_worker", 500))
-        self.orchestrator.thread_count = int(cfg.get("thread_count", 5))
+        self.orchestrator.thread_count = int(cfg.get("thread_count", 10))
         self.orchestrator.use_proxy = bool(cfg.get("use_proxy", True))
         self.orchestrator.proxies = []
         self.orchestrator.nord_username = str(cfg.get("nord_username", "")).strip()

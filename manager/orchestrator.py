@@ -32,7 +32,7 @@ class ManagerOrchestrator:
         data_dir: str,
         proxies: Optional[List[str]] = None,
         batch_size: int = 500,
-        thread_count: int = 5,
+        thread_count: int = 10,
         timeout_seconds: int = 15,
         use_proxy: bool = True,
         docker_manager_urls: Optional[List[str]] = None,
@@ -104,14 +104,38 @@ class ManagerOrchestrator:
                 logger.warning("Loi dong bo NordVPN len Docker Manager %s: %s", url, exc)
         return False
 
-    def sync_urls_to_docker_manager(self, w_urls: List[str], s_urls: List[str]) -> bool:
+    def sync_urls_to_docker_manager(
+        self,
+        w_urls: List[str],
+        s_urls: List[str],
+        p_items: Optional[List[Any]] = None,
+    ) -> bool:
         self.set_workers(w_urls)
         self.set_service_urls(s_urls)
+        payload: Dict[str, Any] = {"workers": w_urls, "worker_services": s_urls}
+        if p_items is not None:
+            p_urls = [
+                (it.get("url", "").strip() if isinstance(it, dict) else str(it).strip())
+                for it in p_items
+            ]
+            payload["proxy_servers"] = [u for u in p_urls if u]
+            payload["proxy_server_configs"] = [
+                it if isinstance(it, dict) else {
+                    "url": str(it).strip(),
+                    "mode": "vpn",
+                    "proxy_type": "static",
+                    "manual_proxies": [],
+                    "nord_username": "",
+                    "nord_password": "",
+                }
+                for it in p_items
+                if (it.get("url", "").strip() if isinstance(it, dict) else str(it).strip())
+            ]
         for url in self.docker_manager_urls:
             try:
                 resp = requests.post(
                     f"{url}/config/urls",
-                    json={"workers": w_urls, "worker_services": s_urls},
+                    json=payload,
                     timeout=15.0,
                 )
                 if resp.status_code == 200:

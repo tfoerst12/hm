@@ -21,21 +21,27 @@ from PyQt5.QtWidgets import (
 try:
     from manager.config import (
         load_docker_managers,
+        load_proxy_server_configs,
         load_worker_services,
         load_workers,
         save_docker_managers,
+        save_proxy_servers,
         save_worker_services,
         save_workers,
     )
+    from manager.ui.proxy_server_tab import ProxyServerCrudTab
 except ImportError:
     from config import (
         load_docker_managers,
+        load_proxy_server_configs,
         load_worker_services,
         load_workers,
         save_docker_managers,
+        save_proxy_servers,
         save_worker_services,
         save_workers,
     )
+    from ui.proxy_server_tab import ProxyServerCrudTab
 
 
 def _normalize_url(raw: str) -> str:
@@ -261,9 +267,11 @@ class UrlEditorDialog(QDialog):
         self.tab_manager = _SingleManagerTab()
         self.tab_check = _UrlCrudTab("Worker Check")
         self.tab_service = _UrlCrudTab("Worker Service")
+        self.tab_proxy = ProxyServerCrudTab()
         self.tabs.addTab(self.tab_manager, "Docker Manager")
         self.tabs.addTab(self.tab_check, "Worker Check")
         self.tabs.addTab(self.tab_service, "Worker Service")
+        self.tabs.addTab(self.tab_proxy, "Proxy Server")
         layout.addWidget(self.tabs)
 
         btn_row = QHBoxLayout()
@@ -281,11 +289,13 @@ class UrlEditorDialog(QDialog):
         self.tab_manager.set_url(load_docker_managers())
         self.tab_check.set_urls(load_workers())
         self.tab_service.set_urls(load_worker_services())
+        self.tab_proxy.set_items(load_proxy_server_configs())
 
     def _on_save(self) -> None:
         m_urls = self.tab_manager.get_urls()
         w_urls = self.tab_check.get_urls()
         s_urls = self.tab_service.get_urls()
+        p_items = self.tab_proxy.get_items()
         if not w_urls:
             QMessageBox.warning(self, "Thông báo", "Cần ít nhất một URL Worker Check.")
             return
@@ -293,13 +303,14 @@ class UrlEditorDialog(QDialog):
         save_docker_managers(m_urls)
         save_workers(w_urls)
         save_worker_services(s_urls)
+        save_proxy_servers(p_items)
         self.orchestrator.set_docker_managers(m_urls)
-        synced = self.orchestrator.sync_urls_to_docker_manager(w_urls, s_urls) if m_urls else False
+        synced = self.orchestrator.sync_urls_to_docker_manager(w_urls, s_urls, p_items) if m_urls else False
         self.urls_updated_signal.emit()
         note = " (đã đồng bộ lên Docker Manager)" if synced else ""
         dm_txt = m_urls[0] if m_urls else "Đã xóa"
         QMessageBox.information(
             self, "Thành công",
-            f"Docker Manager: {dm_txt}\nWorker Check: {len(w_urls)} | Worker Service: {len(s_urls)}{note}",
+            f"Docker Manager: {dm_txt}\nWorker Check: {len(w_urls)} | Worker Service: {len(s_urls)} | Proxy Server: {len(p_items)}{note}",
         )
         self.hide()

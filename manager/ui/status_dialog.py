@@ -104,10 +104,11 @@ class StatusDialog(QDialog):
         self.lbl_summary.setText(
             f"Worker Check: {data['online_workers']}/{data['total_workers']} Online | "
             f"Worker Service: {data['online_services']}/{data['total_services']} Online | "
+            f"Proxy: {data.get('online_proxies', 0)}/{data.get('total_proxies', 0)} Online | "
             f"Đã xong: {st['done']}/{st['total']} | Chờ: {st['pending']}"
         )
 
-        all_rows = data.get("workers", []) + data.get("services", [])
+        all_rows = data.get("workers", []) + data.get("services", []) + data.get("proxy_servers", [])
         self.table.setRowCount(len(all_rows))
         for i, w in enumerate(all_rows):
             kind_item = QTableWidgetItem(w["kind"])
@@ -118,7 +119,9 @@ class StatusDialog(QDialog):
 
             st_item = QTableWidgetItem(w["state"])
             st_item.setTextAlignment(Qt.AlignCenter)
-            if not w["is_online"]:
+            if "LƯU LƯỢNG" in str(w["state"]).upper():
+                st_item.setForeground(QColor("#d97706"))
+            elif not w["is_online"] or w["state"] == "ERROR":
                 st_item.setForeground(QColor("#cc0000"))
             elif w["state"] == "RUNNING":
                 st_item.setForeground(QColor("#0066cc"))

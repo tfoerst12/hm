@@ -99,7 +99,7 @@ class SettingsDialog(QDialog):
         self.settings = load_settings()
         self.txt_output.setText(str(self.settings.get("output_dir", "")))
         self.spin_batch.setValue(int(self.settings.get("batch_size_per_worker", 500)))
-        self.spin_threads.setValue(int(self.settings.get("thread_count", 5)))
+        self.spin_threads.setValue(int(self.settings.get("thread_count", 10)))
         self.spin_wake.setValue(int(self.settings.get("wake_interval_seconds", 15)))
         self.txt_nord_user.setText(str(self.settings.get("nord_username", "")))
         self.txt_nord_pass.setText(str(self.settings.get("nord_password", "")))
