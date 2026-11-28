@@ -25,6 +25,22 @@ def extract_email_from_row(row: Dict[str, Any]) -> str:
     return acc.lower() if "@" in acc else ""
 
 
+def extract_account_key_from_row(row: Dict[str, Any]) -> str:
+    """Tao khoa duy nhat email:password tu ban ghi token (neu khong co pass moi dung email)."""
+    acc = str(row.get("account", "") or row.get("email", "")).strip()
+    if not acc:
+        return ""
+    head = acc.split(" | ", 1)[0].strip()
+    for sep in (":", "|", "\t"):
+        if sep in head:
+            left, right = head.split(sep, 1)
+            em = left.strip().lower()
+            pwd = right.strip()
+            if "@" in em and pwd:
+                return f"{em}:{pwd}"
+    return extract_email_from_row(row)
+
+
 def _fsync_file(f) -> None:
     try:
         os.fsync(f.fileno())
@@ -71,7 +87,12 @@ class WorkerServiceStore:
                         continue
                     try:
                         obj = json.loads(s)
-                        em = str(obj.get("email", "")).lower() if is_outbox else extract_email_from_row(obj)
+                        em = (
+                            str(obj.get("account_key", "")).strip()
+                            or extract_account_key_from_row({"account": obj.get("account", "") or obj.get("email", "")})
+                            if is_outbox
+                            else extract_account_key_from_row(obj)
+                        )
                         if em:
                             emails.add(em)
                     except Exception:
@@ -87,7 +108,7 @@ class WorkerServiceStore:
         with self._lock:
             with open(self.pending_file, "a", encoding="utf-8") as f:
                 for row in items:
-                    em = extract_email_from_row(row)
+                    em = extract_account_key_from_row(row)
                     if not em or em in self.seen_emails or em in self._pending_emails:
                         continue
                     f.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -102,17 +123,19 @@ class WorkerServiceStore:
             rows = self._read_jsonl(self.pending_file)
             return [
                 r for r in rows
-                if extract_email_from_row(r) and extract_email_from_row(r) not in self.seen_emails
+                if extract_account_key_from_row(r) and extract_account_key_from_row(r) not in self.seen_emails
             ]
 
     def mark_classified(self, email: str, account: str, services: List[str], token_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         em = email.strip().lower()
+        acct_key = extract_account_key_from_row({"account": account, "email": em}) or em
         created_record: Optional[Dict[str, Any]] = None
         with self._lock:
-            if em not in self._outbox_emails:
+            if acct_key not in self._outbox_emails:
                 record = {
                     "id": str(uuid.uuid4()),
                     "email": em,
+                    "account_key": acct_key,
                     "account": account,
                     "services": sorted(list(set(services))),
                     "token_data": token_data,
@@ -121,17 +144,17 @@ class WorkerServiceStore:
                     f.write(json.dumps(record, ensure_ascii=False) + "\n")
                     f.flush()
                     _fsync_file(f)
-                self._outbox_emails.add(em)
+                self._outbox_emails.add(acct_key)
                 created_record = record
 
-            if em and em not in self.seen_emails:
-                self.seen_emails.add(em)
+            if acct_key and acct_key not in self.seen_emails:
+                self.seen_emails.add(acct_key)
                 with open(self.seen_file, "a", encoding="utf-8") as f:
-                    f.write(em + "\n")
+                    f.write(acct_key + "\n")
                     f.flush()
                     _fsync_file(f)
 
-            self._pending_emails.discard(em)
+            self._pending_emails.discard(acct_key)
             self._since_compact += 1
             if self._since_compact >= 25:
                 self._compact_pending_locked()
@@ -142,7 +165,7 @@ class WorkerServiceStore:
         if not os.path.exists(self.pending_file):
             return
         rows = self._read_jsonl(self.pending_file)
-        kept = [r for r in rows if extract_email_from_row(r) not in self.seen_emails]
+        kept = [r for r in rows if extract_account_key_from_row(r) not in self.seen_emails]
         if len(kept) != len(rows):
             self._write_jsonl(self.pending_file, kept)
 
@@ -159,7 +182,12 @@ class WorkerServiceStore:
             removed = len(rows) - len(kept)
             if removed > 0:
                 self._write_jsonl(self.outbox_file, kept)
-                self._outbox_emails = {str(r.get("email", "")).lower() for r in kept if r.get("email")}
+                self._outbox_emails = {
+                    str(r.get("account_key", "")).strip()
+                    or extract_account_key_from_row({"account": r.get("account", "") or r.get("email", "")})
+                    for r in kept
+                    if r.get("account_key") or r.get("account") or r.get("email")
+                }
             self._compact_pending_locked()
             return removed
 
