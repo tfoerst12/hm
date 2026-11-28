@@ -41,6 +41,13 @@ def extract_email(raw_line: str) -> Optional[str]:
     return m.group(1).lower() if m else None
 
 
+def _fsync_file(f) -> None:
+    try:
+        os.fsync(f.fileno())
+    except Exception:
+        pass
+
+
 class WorkerCheckOutbox:
     """Quan ly 3 file ben vung: pending_accounts.txt, outbox_ok_tokens.jsonl, outbox_non_ok.jsonl."""
 
@@ -129,6 +136,7 @@ class WorkerCheckOutbox:
                         existing_emails.add(em)
                     added += 1
                 f.flush()
+                _fsync_file(f)
             return added
 
     def append_non_ok(self, records: List[Dict[str, str]]) -> int:
@@ -155,6 +163,7 @@ class WorkerCheckOutbox:
                         existing_emails.add(em)
                     added += 1
                 f.flush()
+                _fsync_file(f)
             return added
 
     def peek_ok_tokens(self, limit: int = 100) -> List[Dict[str, Any]]:
@@ -224,6 +233,7 @@ class WorkerCheckOutbox:
             for r in rows:
                 f.write(json.dumps(r, ensure_ascii=False) + "\n")
             f.flush()
+            _fsync_file(f)
 
     @staticmethod
     def _write_lines(path: str, lines: List[str]) -> None:
@@ -231,3 +241,4 @@ class WorkerCheckOutbox:
             if lines:
                 f.write("\n".join(lines) + "\n")
             f.flush()
+            _fsync_file(f)

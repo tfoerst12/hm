@@ -9,6 +9,7 @@ Bo dieu phoi chay tren Docker Manager:
 from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import logging
+import os
 import threading
 import time
 from typing import Any, Dict, List, Optional
@@ -65,9 +66,18 @@ class DockerManagerOrchestrator:
         self.workers: Dict[str, WorkerNodeState] = {}
         self.service_nodes: Dict[str, WorkerNodeState] = {}
         self.service_urls: List[str] = []
+        self.public_url: str = (
+            os.environ.get("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+            or os.environ.get("DOCKER_MANAGER_URL", "").strip().rstrip("/")
+        )
 
         self.set_workers(worker_urls)
         self.set_service_urls(service_urls)
+
+    def set_public_url(self, url: str) -> None:
+        clean = self._norm(url)
+        if clean and not self.public_url:
+            self.public_url = clean
 
     def _get_session(self) -> requests.Session:
         sess = getattr(self._local, "session", None)
@@ -237,6 +247,7 @@ class DockerManagerOrchestrator:
                 "thread_count": self.thread_count,
                 "timeout_seconds": self.timeout_seconds,
                 "worker_service_urls": svc_urls,
+                "docker_manager_url": self.public_url,
             }
             try:
                 resp = self._get_session().post(f"{node.url}/start", json=payload, timeout=20.0)

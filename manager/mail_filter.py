@@ -21,9 +21,9 @@ for p in (BASE_DIR, PROJECT_ROOT):
         sys.path.insert(0, p)
 
 try:
-    from manager.config import DATA_DIR, MICROSOFT_DOMAINS
+    from manager.config import DATA_DIR, MICROSOFT_DOMAINS, TARGET_MAIL_GROUPS
 except ImportError:
-    from config import DATA_DIR, MICROSOFT_DOMAINS
+    from config import DATA_DIR, MICROSOFT_DOMAINS, TARGET_MAIL_GROUPS
 
 _JUNK_DOMAINS = {
     "example.com",
@@ -259,15 +259,18 @@ class MailFilter:
 
     @staticmethod
     def resolve_domain_folder(domain: str) -> str:
-        """Phan loai vao 5 nhom ten mien chinh."""
-        dl = str(domain or "").lower()
-        if any(m in dl for m in ("hotmail", "live", "msn", "windowslive")):
+        """Phan loai vao 4 nhom ten mien muc tieu (hotmail, outlook, yahoo, gmail) hoac other."""
+        dl = str(domain or "").lower().strip()
+        prefix = dl.split(".", 1)[0] if "." in dl else dl
+        if prefix in ("hotmail", "live", "msn", "windowslive") or dl in MICROSOFT_DOMAINS:
+            if "outlook" in prefix:
+                return "outlook"
             return "hotmail"
-        if "outlook" in dl:
+        if prefix == "outlook":
             return "outlook"
-        if any(y in dl for y in ("yahoo", "ymail", "rocketmail")):
+        if prefix in ("yahoo", "ymail", "rocketmail"):
             return "yahoo"
-        if any(g in dl for g in ("gmail", "googlemail")):
+        if prefix in ("gmail", "googlemail"):
             return "gmail"
         return "other"
 
@@ -317,7 +320,7 @@ class MailFilter:
             parsed_results, data_rac_lines = self._parse_lines_chunk(lines)
 
         domain_groups: Dict[str, List[str]] = {}
-        microsoft_accounts: List[str] = []
+        target_accounts: List[str] = []
         newly_seen: List[str] = []
 
         total_valid = 0
@@ -325,6 +328,12 @@ class MailFilter:
 
         with self._lock:
             for email, password, domain in parsed_results:
+                folder_name = self.resolve_domain_folder(domain)
+                if folder_name not in TARGET_MAIL_GROUPS and domain not in MICROSOFT_DOMAINS:
+                    # Chi giu lai 4 nhom hotmail, outlook, yahoo, gmail; domain khac dua vao data rac
+                    data_rac_lines.append(f"{email}:{password}")
+                    continue
+
                 if email in self.seen_emails:
                     total_duplicate += 1
                     continue
@@ -335,18 +344,16 @@ class MailFilter:
 
                 # Chi trich xuat dung chuan email:password de check, loai bo toan bo du thua
                 clean_entry = f"{email}:{password}"
-                folder_name = self.resolve_domain_folder(domain)
+                group_key = folder_name if folder_name in TARGET_MAIL_GROUPS else "hotmail"
 
-                if folder_name not in domain_groups:
-                    domain_groups[folder_name] = []
-                domain_groups[folder_name].append(clean_entry)
-
-                if domain in MICROSOFT_DOMAINS or folder_name in ("hotmail", "outlook"):
-                    microsoft_accounts.append(clean_entry)
+                if group_key not in domain_groups:
+                    domain_groups[group_key] = []
+                domain_groups[group_key].append(clean_entry)
+                target_accounts.append(clean_entry)
 
             if newly_seen:
                 self._save_seen_cache(newly_seen)
 
         total_rac = len(data_rac_lines)
-        return domain_groups, microsoft_accounts, data_rac_lines, total_valid, total_duplicate, total_rac
+        return domain_groups, target_accounts, data_rac_lines, total_valid, total_duplicate, total_rac
 

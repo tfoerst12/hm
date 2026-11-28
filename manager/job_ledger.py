@@ -257,3 +257,8 @@ class JobLedger:
         merged = list(dict.fromkeys(existing + new_lines))
         with open(path, "w", encoding="utf-8") as f:
             f.write("\n".join(merged) + "\n")
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except Exception:
+                pass

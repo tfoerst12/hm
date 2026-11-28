@@ -1,0 +1,11 @@
+{
+  "provider": "auto",
+  "listen_host": "127.0.0.1",
+  "nord_username": "",
+  "nord_password": "",
+  "nord_base_port": 8001,
+  "nord_proxy_count": 5,
+  "nord_default_country": "",
+  "rotate_interval_seconds": 12,
+  "allow_direct_fallback": true
+}

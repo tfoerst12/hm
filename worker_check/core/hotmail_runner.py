@@ -202,9 +202,14 @@ class HotmailRunner:
         proxies = self._load_proxies()
         if not proxies:
             try:
-                from .internal_proxy_rotator import InternalProxyRotator
+                from vpn_proxy import VPNToProxyManager
                 if getattr(self, "_internal_rotator", None) is None:
-                    self._internal_rotator = InternalProxyRotator(start_port=20000, port_count=50)
+                    vpn_cfg = os.path.join(
+                        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "config",
+                        "vpn_config.json",
+                    )
+                    self._internal_rotator = VPNToProxyManager(config_path=vpn_cfg, proxy_count=5)
                     proxies = self._internal_rotator.start()
                     if proxies and self.runtime_config.proxy_file:
                         try:

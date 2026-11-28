@@ -51,6 +51,13 @@ MICROSOFT_DOMAINS: Set[str] = {
     "windowslive.com",
 }
 
+TARGET_MAIL_GROUPS: Set[str] = {
+    "hotmail",
+    "outlook",
+    "yahoo",
+    "gmail",
+}
+
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "output_dir": DEFAULT_OUTPUT_DIR,
     "wake_interval_seconds": 15,

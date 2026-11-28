@@ -18,7 +18,9 @@ import threading
 import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
+
+import requests
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
@@ -36,8 +38,31 @@ logging.basicConfig(
 logger = logging.getLogger("WorkerServiceMain")
 
 DATA_DIR = os.path.join(BASE_DIR, "data")
+DM_URLS_FILE = os.path.join(DATA_DIR, "docker_manager_urls.json")
 
 _DAEMON: Optional["WorkerServiceDaemon"] = None
+
+
+def _load_docker_manager_urls() -> List[str]:
+    urls: List[str] = []
+    env_url = os.environ.get("DOCKER_MANAGER_URL", "").strip()
+    if env_url:
+        for u in env_url.split(","):
+            clean = u.strip().rstrip("/")
+            if clean and clean not in urls:
+                urls.append(clean)
+    if os.path.exists(DM_URLS_FILE):
+        try:
+            with open(DM_URLS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, list):
+                    for u in data:
+                        clean = str(u or "").strip().rstrip("/")
+                        if clean and clean not in urls:
+                            urls.append(clean)
+        except Exception:
+            pass
+    return urls
 
 
 class WorkerServiceDaemon:
@@ -45,10 +70,13 @@ class WorkerServiceDaemon:
         self.store = WorkerServiceStore(DATA_DIR)
         self.detector = ServiceDetector()
         self.stop_event = threading.Event()
+        self._push_event = threading.Event()
+        self._push_lock = threading.Lock()
         self.task_queue: queue.Queue = queue.Queue()
         self.active_workers = 0
         self._lock = threading.Lock()
         self._start_time = time.time()
+        self.docker_manager_urls: List[str] = _load_docker_manager_urls()
 
         # Phuc hoi cac token con dang do truoc khi sleep/restart
         unfinished = self.store.load_unfinished_tokens()
@@ -60,8 +88,29 @@ class WorkerServiceDaemon:
         for i in range(MAX_WORKERS):
             t = threading.Thread(target=self._worker_loop, daemon=True, name=f"ServiceWorker-{i+1}")
             t.start()
+        threading.Thread(target=self._realtime_pusher_loop, daemon=True, name="RealtimePusher").start()
 
-    def submit_tokens(self, items: List[Any]) -> int:
+    def set_docker_manager_urls(self, urls: List[str]) -> None:
+        clean = [str(u or "").strip().rstrip("/") for u in urls if str(u or "").strip()]
+        if not clean:
+            return
+        with self._lock:
+            changed = False
+            for u in clean:
+                if u not in self.docker_manager_urls:
+                    self.docker_manager_urls.append(u)
+                    changed = True
+            if changed:
+                try:
+                    os.makedirs(DATA_DIR, exist_ok=True)
+                    with open(DM_URLS_FILE, "w", encoding="utf-8") as f:
+                        json.dump(self.docker_manager_urls, f, ensure_ascii=False)
+                except Exception:
+                    pass
+
+    def submit_tokens(self, items: List[Any], docker_manager_urls: Optional[List[str]] = None) -> int:
+        if docker_manager_urls:
+            self.set_docker_manager_urls(docker_manager_urls)
         normalized: List[Dict[str, Any]] = []
         for it in items:
             if isinstance(it, dict):
@@ -122,13 +171,58 @@ class WorkerServiceDaemon:
             except Exception as exc:
                 logger.warning("Loi quet Graph API cho %s: %s", email, exc)
 
-        self.store.mark_classified(
+        record = self.store.mark_classified(
             email=email,
             account=account_str or email,
             services=matched_services,
             token_data=row,
         )
         logger.info("Phan loai xong %s -> %s", email, matched_services if matched_services else ["Khong co dich vu"])
+        if record is not None:
+            # Ghi file xong gui realtime ngay sang docker_manager, that bai thi luong du phong gui lai
+            if not self._push_records_to_docker_manager([record], timeout=5.0):
+                self._push_event.set()
+
+    def _push_records_to_docker_manager(self, records: List[Dict[str, Any]], timeout: float = 10.0) -> bool:
+        if not records:
+            return True
+        with self._lock:
+            urls = list(self.docker_manager_urls)
+        if not urls:
+            return False
+        with self._push_lock:
+            for dm_url in urls:
+                try:
+                    resp = requests.post(
+                        f"{dm_url}/push_results",
+                        json={"result_type": "classified", "items": records},
+                        timeout=timeout,
+                    )
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        ack_ids: Set[str] = {str(x) for x in data.get("ack_ids", []) if x}
+                        if not ack_ids:
+                            ack_ids = {str(r.get("id")) for r in records if r.get("id")}
+                        self.store.ack_classified(ack_ids)
+                        logger.info("Da gui realtime %d ket qua phan loai toi %s", len(ack_ids), dm_url)
+                        return True
+                except Exception as exc:
+                    logger.debug("Loi push realtime toi docker_manager %s: %s", dm_url, exc)
+        return False
+
+    def _realtime_pusher_loop(self) -> None:
+        """Day bu cac ket qua con trong outbox neu lan push ngay truoc do bi gian doan."""
+        while not self.stop_event.is_set():
+            self._push_event.wait(timeout=3.0)
+            self._push_event.clear()
+            if self.stop_event.is_set():
+                break
+            try:
+                pending = self.store.pull_classified(limit=100)
+                if pending and self.docker_manager_urls:
+                    self._push_records_to_docker_manager(pending, timeout=12.0)
+            except Exception as exc:
+                logger.debug("Loi realtime_pusher_loop: %s", exc)
 
     def get_status(self) -> Dict[str, Any]:
         counts = self.store.counts()
@@ -187,7 +281,13 @@ class WorkerServiceHandler(BaseHTTPRequestHandler):
 
         if path in ("/submit_tokens", "/check_services", "/tokens"):
             items = body.get("tokens", body.get("accounts", [])) if isinstance(body, dict) else (body if isinstance(body, list) else [])
-            queued = daemon.submit_tokens(items)
+            dm_urls: List[str] = []
+            if isinstance(body, dict):
+                if body.get("docker_manager_url"):
+                    dm_urls.append(str(body.get("docker_manager_url")))
+                if isinstance(body.get("docker_manager_urls"), list):
+                    dm_urls.extend([str(x) for x in body.get("docker_manager_urls") if x])
+            queued = daemon.submit_tokens(items, docker_manager_urls=dm_urls or None)
             self._send_json(HTTPStatus.OK, {
                 "success": True,
                 "received": len(items),

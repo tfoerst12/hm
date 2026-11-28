@@ -35,7 +35,7 @@ class FilterDispatchWorker(QThread):
     def run(self) -> None:
         try:
             self.progress_signal.emit("Đang lọc dữ liệu...")
-            domain_groups, ms_accounts, data_rac, valid_cnt, dup_cnt, rac_cnt = (
+            _, check_accounts, data_rac, valid_cnt, dup_cnt, rac_cnt = (
                 self.mail_filter.filter_and_categorize(self.raw_text, max_workers=4)
             )
             date_str = datetime.now().strftime("%d%m%Y")
@@ -52,29 +52,14 @@ class FilterDispatchWorker(QThread):
                 with open(rac_path, "w", encoding="utf-8") as f:
                     f.write("\n".join(merged) + "\n")
 
-            clean_base = os.path.join(self.output_dir, "Clean")
-            for domain_name, lines in domain_groups.items():
-                if domain_name in ("hotmail", "outlook") or not lines:
-                    continue
-                d_dir = os.path.join(clean_base, domain_name, date_str)
-                os.makedirs(d_dir, exist_ok=True)
-                p_path = os.path.join(d_dir, f"{domain_name}_clean.txt")
-                existing = []
-                if os.path.exists(p_path):
-                    with open(p_path, "r", encoding="utf-8", errors="replace") as f:
-                        existing = [ln.strip() for ln in f if ln.strip()]
-                merged = list(dict.fromkeys(existing + lines))
-                with open(p_path, "w", encoding="utf-8") as f:
-                    f.write("\n".join(merged) + "\n")
-
-            if ms_accounts:
-                self.progress_signal.emit(f"Đang đánh thức và chia đều {len(ms_accounts)} tài khoản...")
-                self.orchestrator.enqueue_accounts(ms_accounts)
+            if check_accounts:
+                self.progress_signal.emit(f"Đang đánh thức và chia đều {len(check_accounts)} tài khoản...")
+                self.orchestrator.enqueue_accounts(check_accounts)
                 self.orchestrator.wake_all_workers(timeout=25.0)
                 self.orchestrator.wake_services(timeout=20.0)
                 self.orchestrator.dispatch_evenly()
 
-            msg = f"Hợp lệ: {valid_cnt} | Rác: {rac_cnt} | Trùng: {dup_cnt} | Đưa vào check: {len(ms_accounts)}"
+            msg = f"Hợp lệ: {valid_cnt} | Rác: {rac_cnt} | Trùng: {dup_cnt} | Đưa vào check: {len(check_accounts)}"
             self.finished_signal.emit(True, msg)
         except Exception as exc:
             self.finished_signal.emit(False, f"Lỗi xử lý: {exc}")

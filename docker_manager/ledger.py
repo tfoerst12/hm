@@ -33,6 +33,13 @@ def extract_email(raw: str) -> str:
     return m.group(1).lower() if m else ""
 
 
+def _fsync_file(f) -> None:
+    try:
+        os.fsync(f.fileno())
+    except Exception:
+        pass
+
+
 class DockerManagerLedger:
     def __init__(self, data_dir: str):
         self.data_dir = data_dir
@@ -149,6 +156,7 @@ class DockerManagerLedger:
                     if em in self.entries:
                         self.entries[em]["status"] = "done"
                 f.flush()
+                _fsync_file(f)
             self._save_ledger()
         return ack_ids
 
@@ -227,3 +235,4 @@ class DockerManagerLedger:
             for r in rows:
                 f.write(json.dumps(r, ensure_ascii=False) + "\n")
             f.flush()
+            _fsync_file(f)

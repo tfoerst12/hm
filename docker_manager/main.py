@@ -110,6 +110,12 @@ class DockerManagerHandler(BaseHTTPRequestHandler):
         if orch is None:
             self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Server not ready"})
             return
+        host = str(self.headers.get("Host", "") or "").strip()
+        if host:
+            proto = str(self.headers.get("X-Forwarded-Proto", "") or "").strip()
+            if not proto:
+                proto = "http" if host.startswith("127.0.0.1") or host.startswith("localhost") else "https"
+            orch.set_public_url(f"{proto}://{host}")
         path = self.path.split("?")[0].rstrip("/")
         body = self._read_json()
 
@@ -123,6 +129,14 @@ class DockerManagerHandler(BaseHTTPRequestHandler):
                 batch_size=body.get("batch_size"),
             )
             self._send_json(HTTPStatus.OK, {"success": True, "queued": added, "stats": orch.ledger.get_stats()})
+        elif path == "/push_results":
+            # Nhan ket qua realtime tu worker_check / worker_service va ghi ngay xuong file
+            result_type = str(body.get("result_type", "classified")).strip() or "classified"
+            items = body.get("items", [])
+            if not isinstance(items, list):
+                items = []
+            ack_ids = orch.ledger.record_worker_results(items, result_type)
+            self._send_json(HTTPStatus.OK, {"success": True, "ack_ids": ack_ids, "saved": len(ack_ids)})
         elif path == "/ack_results":
             ids = {str(x) for x in body.get("ids", []) if x}
             removed = orch.ledger.ack_client_results(ids)

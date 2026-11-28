@@ -169,18 +169,26 @@ class ManagerApp:
 
     def _orchestrator_loop(self) -> None:
         last_status_check = 0.0
+        last_full_cycle = 0.0
         status_check_interval = 300.0  # Kiem tra status tat ca worker moi 5 phut (300s)
 
         while not self.stop_event.is_set():
             try:
                 if self.orchestrator.has_active_work():
-                    self.orchestrator.run_cycle()
-                    last_status_check = time.time()
+                    now = time.time()
+                    wake_interval = max(5, int(self.settings.get("wake_interval_seconds", 15)))
+                    if (now - last_full_cycle) >= wake_interval:
+                        self.orchestrator.run_cycle()
+                        last_full_cycle = time.time()
+                        last_status_check = last_full_cycle
+                    else:
+                        # Keo ket qua realtime moi 2s trong luc cho nhip wake ke tiep
+                        self.orchestrator.pull_and_ack_all()
                     st = self.orchestrator.ledger.get_stats()
                     self.tray_icon.setToolTip(
                         f"Đang xử lý: {st['done']}/{st['total']} | Chờ: {st['pending']}"
                     )
-                    wait_sec = int(self.settings.get("wake_interval_seconds", 15))
+                    wait_sec = 2
                 else:
                     self.orchestrator.run_cycle()
                     now = time.time()
@@ -195,7 +203,7 @@ class ManagerApp:
                         f"Đang nghỉ | Online: {online_all}/{total_all} | Xong: {st['done']}"
                     )
                     wait_sec = 5
-                self.stop_event.wait(max(3, wait_sec))
+                self.stop_event.wait(max(2, wait_sec))
             except Exception as exc:
                 logger.error("Loi vong lap dieu phoi: %s", exc)
                 self.stop_event.wait(5)

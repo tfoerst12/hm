@@ -8,7 +8,6 @@ Entry point Docker worker_check:
 """
 
 from __future__ import annotations
-from concurrent.futures import ThreadPoolExecutor
 import gc
 import json
 import logging
@@ -20,10 +19,7 @@ import threading
 import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
-
-import requests
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
@@ -32,8 +28,9 @@ if BASE_DIR not in sys.path:
 from core.client_store import ClientStore
 from core.hotmail.config import RuntimeConfig, _build_output_paths
 from core.hotmail_runner import HotmailRunner
-from core.internal_proxy_rotator import InternalProxyRotator
+from vpn_proxy import VPNToProxyManager
 from outbox import WorkerCheckOutbox, extract_email
+from realtime_pusher import RealtimeResultPusher
 
 logging.basicConfig(
     level=logging.INFO,
@@ -46,6 +43,7 @@ CONFIG_DIR = os.path.join(BASE_DIR, "config")
 DATA_DIR = os.path.join(BASE_DIR, "data")
 RUNNER_OUTPUT_DIR = os.path.join(BASE_DIR, "output")
 SERVICE_CONFIG_FILE = os.path.join(CONFIG_DIR, "worker_service.json")
+VPN_CONFIG_FILE = os.path.join(CONFIG_DIR, "vpn_config.json")
 
 FIXED_PROCESS_COUNT = 5
 FIXED_THREADS_PER_PROCESS = 5
@@ -84,8 +82,16 @@ def load_worker_service_urls() -> List[str]:
     return urls
 
 
+def load_docker_manager_urls() -> List[str]:
+    env_url = os.environ.get("DOCKER_MANAGER_URL", "").strip()
+    urls: List[str] = []
+    if env_url:
+        urls.extend([u.strip().rstrip("/") for u in env_url.split(",") if u.strip()])
+    return urls
+
+
 class WorkerCheckService:
-    """Quan ly tien trinh check Hotmail, thu hoach output va day token sang worker_service."""
+    """Quan ly tien trinh check Hotmail, thu hoach output va day ket qua realtime."""
 
     def __init__(self):
         self.outbox = WorkerCheckOutbox(DATA_DIR)
@@ -97,15 +103,28 @@ class WorkerCheckService:
         self._last_error = ""
         self._total_accounts = 0
         self._runner: Optional[HotmailRunner] = None
-        self._rotator: Optional[InternalProxyRotator] = None
+        self._rotator: Optional[VPNToProxyManager] = None
         self._worker_thread: Optional[threading.Thread] = None
         self._harvested_emails: Set[str] = set()
         self.worker_service_urls: List[str] = load_worker_service_urls()
-        self._service_rr_idx = 0
+        self.docker_manager_urls: List[str] = load_docker_manager_urls()
+
+        saved_cfg = self.outbox.load_run_config()
+        if isinstance(saved_cfg.get("docker_manager_urls"), list):
+            for u in saved_cfg.get("docker_manager_urls", []):
+                clean = str(u or "").strip().rstrip("/")
+                if clean and clean not in self.docker_manager_urls:
+                    self.docker_manager_urls.append(clean)
 
         os.makedirs(RUNNER_OUTPUT_DIR, exist_ok=True)
-        self._pusher_thread = threading.Thread(target=self._service_pusher_loop, daemon=True)
-        self._pusher_thread.start()
+        self.pusher = RealtimeResultPusher(
+            outbox=self.outbox,
+            stop_event=self.stop_event,
+            get_service_urls=lambda: list(self.worker_service_urls or load_worker_service_urls()),
+            get_dm_urls=lambda: list(self.docker_manager_urls),
+            is_running_fn=lambda: self._state == "running",
+        )
+        self.pusher.start()
 
         # Neu container vua thuc day sau khi sleep ma con pending_accounts -> chay tiep ngay
         self._resume_pending_if_any()
@@ -124,6 +143,7 @@ class WorkerCheckService:
                 thread_count=int(cfg.get("thread_count", 5)),
                 timeout_seconds=int(cfg.get("timeout_seconds", 15)),
                 worker_service_urls=cfg.get("worker_service_urls") or self.worker_service_urls,
+                docker_manager_urls=cfg.get("docker_manager_urls") or self.docker_manager_urls,
             )
         except Exception as exc:
             logger.error("Loi resume pending accounts: %s", exc)
@@ -157,6 +177,8 @@ class WorkerCheckService:
         thread_count: int = 5,
         timeout_seconds: int = 15,
         worker_service_urls: Optional[List[str]] = None,
+        docker_manager_url: Optional[str] = None,
+        docker_manager_urls: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         clean_accounts = [str(a).strip() for a in accounts if str(a).strip()]
         if not clean_accounts:
@@ -167,6 +189,15 @@ class WorkerCheckService:
             self.worker_service_urls = [
                 str(u).strip().rstrip("/") for u in worker_service_urls if str(u).strip()
             ]
+        dm_inputs: List[str] = []
+        if docker_manager_url:
+            dm_inputs.append(str(docker_manager_url).strip().rstrip("/"))
+        if docker_manager_urls:
+            dm_inputs.extend([str(u).strip().rstrip("/") for u in docker_manager_urls if str(u).strip()])
+        if dm_inputs:
+            for u in dm_inputs:
+                if u and u not in self.docker_manager_urls:
+                    self.docker_manager_urls.append(u)
 
         with self._lock:
             total_pending = self.outbox.add_pending_accounts(clean_accounts)
@@ -178,6 +209,7 @@ class WorkerCheckService:
                 "thread_count": FIXED_REPORTED_THREADS,
                 "timeout_seconds": max(5, int(timeout_seconds)),
                 "worker_service_urls": self.worker_service_urls,
+                "docker_manager_urls": self.docker_manager_urls,
             })
 
             if self._state == "running":
@@ -200,9 +232,10 @@ class WorkerCheckService:
                     f.write("\n".join(pending_all) + "\n")
 
                 if use_proxy:
-                    self._rotator = InternalProxyRotator(
-                        start_port=20000,
-                        port_count=20,
+                    # Khởi tạo đúng 5 cổng proxy theo cấu hình VPNToProxy và xoay IP liên tục
+                    self._rotator = VPNToProxyManager(
+                        config_path=VPN_CONFIG_FILE,
+                        proxy_count=FIXED_REPORTED_THREADS,
                         upstream_proxies=clean_proxies,
                     )
                     effective_proxies = self._rotator.start() or list(self._rotator.proxies)
@@ -316,6 +349,7 @@ class WorkerCheckService:
             except Exception as exc:
                 logger.debug("Loi doc ok.txt: %s", exc)
 
+        added_ok = 0
         if ok_items:
             added_ok = self.outbox.append_ok_tokens(ok_items)
             if added_ok:
@@ -340,6 +374,7 @@ class WorkerCheckService:
             except Exception as exc:
                 logger.debug("Loi doc %s: %s", fname, exc)
 
+        added_non = 0
         if non_ok_records:
             added_non = self.outbox.append_non_ok(non_ok_records)
             if added_non:
@@ -347,6 +382,10 @@ class WorkerCheckService:
 
         if newly_confirmed:
             self.outbox.remove_pending_emails(newly_confirmed)
+
+        if added_ok or added_non:
+            # Danh thuc luong day ngay lap tuc de gui du lieu realtime
+            self.pusher.notify()
 
     def _run_loop(self) -> None:
         try:
@@ -357,7 +396,7 @@ class WorkerCheckService:
                     self._runner._sync_process_records()
                     if all(not p.is_alive() for p in self._runner._processes):
                         break
-                    time.sleep(2.0)
+                    time.sleep(0.3)
                 self._runner.wait()
 
             self._harvest_runner_outputs()
@@ -381,96 +420,6 @@ class WorkerCheckService:
             if not self.stop_event.is_set() and self.outbox.load_pending_accounts():
                 logger.info("Con tai khoan moi trong pending_accounts, tu dong chay tiep...")
                 self._resume_pending_if_any()
-
-    def _service_pusher_loop(self) -> None:
-        """
-        Luong ngam danh thuc worker_service va gui token OK khi co viec.
-        Khong co viec thi nghi, gui xong xoa ngay de chong trung lap.
-        """
-        while not self.stop_event.is_set():
-            try:
-                batch = self.outbox.peek_ok_tokens(limit=50)
-                is_running = self._state == "running"
-                if not batch and not is_running:
-                    self.stop_event.wait(5.0)
-                    continue
-
-                urls = self.worker_service_urls or load_worker_service_urls()
-                if not urls:
-                    self.stop_event.wait(5.0)
-                    continue
-
-                # Danh thuc dong thoi tat ca worker_service va loai bo con het luu luong Render
-                online_services = self._wake_worker_service(urls)
-
-                if batch and online_services:
-                    sent_ids = self._send_batch_to_worker_service(online_services, batch)
-                    if sent_ids:
-                        removed = self.outbox.delete_ok_tokens_by_ids(sent_ids)
-                        logger.info("Da chia deu %d token sang worker_service va xoa khoi outbox", removed)
-                        continue
-            except Exception as exc:
-                logger.debug("Loi service_pusher_loop: %s", exc)
-            self.stop_event.wait(5.0)
-
-    def _wake_worker_service(self, urls: List[str]) -> List[str]:
-        """Danh thuc dong thoi worker_service, bo qua con het luu luong (503/402/no-server)."""
-        if not urls:
-            return []
-
-        def _ping(u: str):
-            for attempt in range(3):
-                try:
-                    resp = requests.get(f"{u}/status", timeout=15.0)
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        load = int(data.get("queue_size", 0)) + int(data.get("active_workers", 0))
-                        return (u, load)
-                except Exception:
-                    pass
-                if attempt < 2:
-                    self.stop_event.wait(10.0)
-            logger.warning("WorkerService %s da thu danh thuc 3 lan khong phan hoi (het luu luong), chuyen viec cho con khac.", u)
-            return None
-
-        with ThreadPoolExecutor(max_workers=min(16, len(urls))) as ex:
-            results = [r for r in ex.map(_ping, urls) if r is not None]
-
-        results.sort(key=lambda x: x[1])
-        return [u for u, _ in results]
-
-    def _send_batch_to_worker_service(self, urls: List[str], batch: List[Dict[str, Any]]) -> Set[str]:
-        """Chia deu danh sach token cho tat ca worker_service (round-robin + chia slice deu)."""
-        if not urls or not batch:
-            return set()
-
-        n_svc = len(urls)
-        start_idx = self._service_rr_idx % n_svc
-        rotated_urls = urls[start_idx:] + urls[:start_idx]
-        self._service_rr_idx = (self._service_rr_idx + min(len(batch), n_svc)) % n_svc
-
-        # Chia deu batch cho toi da n_svc worker_service
-        buckets: List[List[Dict[str, Any]]] = [[] for _ in range(min(n_svc, len(batch)))]
-        for i, item in enumerate(batch):
-            buckets[i % len(buckets)].append(item)
-
-        def _post_slice(target_url: str, items_slice: List[Dict[str, Any]]) -> Set[str]:
-            payload = {"tokens": items_slice}
-            for ep in (f"{target_url}/submit_tokens", f"{target_url}/check_services", f"{target_url}/tokens"):
-                try:
-                    resp = requests.post(ep, json=payload, timeout=20.0)
-                    if resp.status_code in (200, 201):
-                        return {str(r.get("id")) for r in items_slice if r.get("id")}
-                except Exception as exc:
-                    logger.debug("Loi gui slice toi %s: %s", ep, exc)
-            return set()
-
-        sent_ids: Set[str] = set()
-        with ThreadPoolExecutor(max_workers=len(buckets)) as ex:
-            futures = [ex.submit(_post_slice, rotated_urls[i], buckets[i]) for i in range(len(buckets))]
-            for fut in futures:
-                sent_ids.update(fut.result())
-        return sent_ids
 
     def stop_task(self) -> None:
         self.stop_event.set()
@@ -537,6 +486,8 @@ class WorkerCheckHandler(BaseHTTPRequestHandler):
                     thread_count=int(body.get("thread_count", 5)),
                     timeout_seconds=int(body.get("timeout_seconds", 15)),
                     worker_service_urls=body.get("worker_service_urls"),
+                    docker_manager_url=body.get("docker_manager_url"),
+                    docker_manager_urls=body.get("docker_manager_urls"),
                 )
                 self._send_json(HTTPStatus.OK, res)
             except Exception as exc:

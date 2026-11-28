@@ -10,7 +10,7 @@ import logging
 import os
 import threading
 import uuid
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, List, Optional, Set
 
 logger = logging.getLogger("WorkerServiceOutbox")
 
@@ -23,6 +23,13 @@ def extract_email_from_row(row: Dict[str, Any]) -> str:
         if sep in acc:
             return acc.split(sep)[0].strip().lower()
     return acc.lower() if "@" in acc else ""
+
+
+def _fsync_file(f) -> None:
+    try:
+        os.fsync(f.fileno())
+    except Exception:
+        pass
 
 
 class WorkerServiceStore:
@@ -87,6 +94,7 @@ class WorkerServiceStore:
                     self._pending_emails.add(em)
                     accepted.append(row)
                 f.flush()
+                _fsync_file(f)
         return accepted
 
     def load_unfinished_tokens(self) -> List[Dict[str, Any]]:
@@ -97,8 +105,9 @@ class WorkerServiceStore:
                 if extract_email_from_row(r) and extract_email_from_row(r) not in self.seen_emails
             ]
 
-    def mark_classified(self, email: str, account: str, services: List[str], token_data: Dict[str, Any]) -> None:
+    def mark_classified(self, email: str, account: str, services: List[str], token_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         em = email.strip().lower()
+        created_record: Optional[Dict[str, Any]] = None
         with self._lock:
             if em not in self._outbox_emails:
                 record = {
@@ -111,18 +120,22 @@ class WorkerServiceStore:
                 with open(self.outbox_file, "a", encoding="utf-8") as f:
                     f.write(json.dumps(record, ensure_ascii=False) + "\n")
                     f.flush()
+                    _fsync_file(f)
                 self._outbox_emails.add(em)
+                created_record = record
 
             if em and em not in self.seen_emails:
                 self.seen_emails.add(em)
                 with open(self.seen_file, "a", encoding="utf-8") as f:
                     f.write(em + "\n")
                     f.flush()
+                    _fsync_file(f)
 
             self._pending_emails.discard(em)
             self._since_compact += 1
             if self._since_compact >= 25:
                 self._compact_pending_locked()
+        return created_record
 
     def _compact_pending_locked(self) -> None:
         self._since_compact = 0
@@ -187,3 +200,4 @@ class WorkerServiceStore:
             for r in rows:
                 f.write(json.dumps(r, ensure_ascii=False) + "\n")
             f.flush()
+            _fsync_file(f)
