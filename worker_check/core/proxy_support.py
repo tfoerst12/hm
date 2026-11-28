@@ -111,12 +111,13 @@ def configure_requests_session(
     pool_maxsize: int = 100,
 ):
     session.trust_env = False
+    # Khong tu dong retry HTTP 429 tren cung 1 IP de tranh bi Microsoft khoa nang hon; nhuong cho tang retry doi proxy IP moi
     retry = Retry(
         total=max(0, int(retries)),
         connect=max(0, int(retries)),
         read=max(0, int(retries)),
         backoff_factor=0.2,
-        status_forcelist=(429, 500, 502, 503, 504),
+        status_forcelist=(500, 502, 503, 504),
         allowed_methods=frozenset({"GET", "POST"}),
         raise_on_status=False,
     )

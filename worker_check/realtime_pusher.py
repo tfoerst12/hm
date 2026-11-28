@@ -92,20 +92,29 @@ class RealtimeResultPusher:
             return []
 
         def _ping(u: str):
-            for attempt in range(3):
+            wait_window = 30.0
+            start_ts = time.monotonic()
+            while True:
+                remaining = wait_window - (time.monotonic() - start_ts)
+                req_timeout = min(15.0, max(5.0, remaining if remaining > 0.0 else 5.0))
                 try:
-                    resp = requests.get(f"{u}/status", timeout=15.0)
+                    resp = requests.get(f"{u}/status", timeout=req_timeout)
                     if resp.status_code == 200:
                         data = resp.json()
                         load = int(data.get("queue_size", 0)) + int(data.get("active_workers", 0))
                         return (u, load)
                 except Exception:
                     pass
-                if attempt < 2:
-                    self.stop_event.wait(10.0)
+                elapsed = time.monotonic() - start_ts
+                if elapsed >= wait_window or self.stop_event.is_set():
+                    break
+                sleep_s = min(5.0, wait_window - elapsed)
+                if sleep_s > 0.0:
+                    self.stop_event.wait(sleep_s)
             logger.warning(
-                "WorkerService %s da thu danh thuc 3 lan khong phan hoi (het luu luong), chuyen viec cho con khac.",
+                "WorkerService %s da danh thuc trong %.0fs khong phan hoi (het luu luong), chuyen viec cho con khac.",
                 u,
+                wait_window,
             )
             return None
 

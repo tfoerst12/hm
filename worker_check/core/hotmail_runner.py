@@ -203,27 +203,19 @@ class HotmailRunner:
         if not bool(self.runtime_config.use_proxy):
             return
         proxies = self._load_proxies()
-        if not proxies:
+        if proxies:
+            return
+        data_dir = os.path.dirname(str(self.runtime_config.proxy_file or ""))
+        ps_file = os.path.join(data_dir, "proxy_servers.json") if data_dir else ""
+        if ps_file and os.path.exists(ps_file):
             try:
-                from vpn_proxy import VPNToProxyManager
-                if getattr(self, "_internal_rotator", None) is None:
-                    vpn_cfg = os.path.join(
-                        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                        "config",
-                        "vpn_config.json",
-                    )
-                    self._internal_rotator = VPNToProxyManager(config_path=vpn_cfg, proxy_count=3)
-                    proxies = self._internal_rotator.start()
-                    if proxies and self.runtime_config.proxy_file:
-                        try:
-                            with open(self.runtime_config.proxy_file, "w", encoding="utf-8") as f:
-                                f.write("\n".join(proxies) + "\n")
-                        except Exception:
-                            pass
+                with open(ps_file, "r", encoding="utf-8") as f:
+                    if json.load(f):
+                        return
             except Exception:
-                proxies = []
+                pass
         if not proxies:
-            self.log(format_log("WARN", "Khong co proxy, tu dong chuyen sang chay truc tiep bang IP cua server"))
+            self.log(format_log("WARN", "Khong co proxy hoac docker_proxy, tu dong chuyen sang chay truc tiep"))
             self.runtime_config.use_proxy = False
 
     def _spawn_worker(self):

@@ -28,7 +28,6 @@ if BASE_DIR not in sys.path:
 from core.client_store import ClientStore
 from core.hotmail.config import RuntimeConfig, _build_output_paths
 from core.hotmail_runner import HotmailRunner
-from vpn_proxy import VPNToProxyManager
 from outbox import WorkerCheckOutbox, extract_account_key, extract_email
 from realtime_pusher import RealtimeResultPusher
 
@@ -43,11 +42,11 @@ CONFIG_DIR = os.path.join(BASE_DIR, "config")
 DATA_DIR = os.path.join(BASE_DIR, "data")
 RUNNER_OUTPUT_DIR = os.path.join(BASE_DIR, "output")
 SERVICE_CONFIG_FILE = os.path.join(CONFIG_DIR, "worker_service.json")
-VPN_CONFIG_FILE = os.path.join(CONFIG_DIR, "vpn_config.json")
+PROXY_SERVERS_FILE = os.path.join(CONFIG_DIR, "proxy_servers.json")
 
 FIXED_PROCESS_COUNT = 1
-FIXED_THREADS_PER_PROCESS = 3
-FIXED_REPORTED_THREADS = 3
+FIXED_THREADS_PER_PROCESS = 10
+FIXED_REPORTED_THREADS = 10
 STALL_TIMEOUT_SECONDS = 120.0
 
 NON_OK_FILES = {
@@ -58,6 +57,7 @@ NON_OK_FILES = {
     "too_many_requests": "too_many_requests.txt",
     "not_access_token": "not_access_token.txt",
     "error": "error.txt",
+    "stop": "stop.txt",
 }
 
 _SERVICE_INSTANCE: Optional["WorkerCheckService"] = None
@@ -90,6 +90,25 @@ def load_docker_manager_urls() -> List[str]:
     return urls
 
 
+def load_proxy_server_urls() -> List[str]:
+    env_url = os.environ.get("DOCKER_PROXY_URL", "").strip()
+    urls: List[str] = []
+    if env_url:
+        urls.extend([u.strip().rstrip("/") for u in env_url.split(",") if u.strip()])
+    if os.path.exists(PROXY_SERVERS_FILE):
+        try:
+            with open(PROXY_SERVERS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, list):
+                    for u in data:
+                        clean = str(u or "").strip().rstrip("/")
+                        if clean and clean not in urls:
+                            urls.append(clean)
+        except Exception:
+            pass
+    return urls
+
+
 class WorkerCheckService:
     """Quan ly tien trinh check Hotmail, thu hoach output va day ket qua realtime."""
 
@@ -104,11 +123,11 @@ class WorkerCheckService:
         self._last_error = ""
         self._total_accounts = 0
         self._runner: Optional[HotmailRunner] = None
-        self._rotator: Optional[VPNToProxyManager] = None
         self._worker_thread: Optional[threading.Thread] = None
         self._harvested_emails: Set[str] = set()
         self.worker_service_urls: List[str] = load_worker_service_urls()
         self.docker_manager_urls: List[str] = load_docker_manager_urls()
+        self.proxy_server_urls: List[str] = load_proxy_server_urls()
 
         saved_cfg = self.outbox.load_run_config()
         if isinstance(saved_cfg.get("docker_manager_urls"), list):
@@ -116,6 +135,11 @@ class WorkerCheckService:
                 clean = str(u or "").strip().rstrip("/")
                 if clean and clean not in self.docker_manager_urls:
                     self.docker_manager_urls.append(clean)
+        if isinstance(saved_cfg.get("proxy_server_urls"), list):
+            for u in saved_cfg.get("proxy_server_urls", []):
+                clean = str(u or "").strip().rstrip("/")
+                if clean and clean not in self.proxy_server_urls:
+                    self.proxy_server_urls.append(clean)
 
         os.makedirs(RUNNER_OUTPUT_DIR, exist_ok=True)
         self.pusher = RealtimeResultPusher(
@@ -141,10 +165,11 @@ class WorkerCheckService:
                 accounts=pending,
                 proxies=cfg.get("proxies", []),
                 use_proxy=bool(cfg.get("use_proxy", True)),
-                thread_count=int(cfg.get("thread_count", 3)),
+                thread_count=int(cfg.get("thread_count", 10)),
                 timeout_seconds=int(cfg.get("timeout_seconds", 15)),
                 worker_service_urls=cfg.get("worker_service_urls") or self.worker_service_urls,
                 docker_manager_urls=cfg.get("docker_manager_urls") or self.docker_manager_urls,
+                proxy_server_urls=cfg.get("proxy_server_urls") or self.proxy_server_urls,
                 nord_username=str(cfg.get("nord_username", "")),
                 nord_password=str(cfg.get("nord_password", "")),
             )
@@ -177,11 +202,13 @@ class WorkerCheckService:
         accounts: List[str],
         proxies: Optional[List[str]] = None,
         use_proxy: bool = True,
-        thread_count: int = 3,
+        thread_count: int = 10,
         timeout_seconds: int = 15,
         worker_service_urls: Optional[List[str]] = None,
         docker_manager_url: Optional[str] = None,
         docker_manager_urls: Optional[List[str]] = None,
+        proxy_server_urls: Optional[List[str]] = None,
+        worker_id: str = "",
         nord_username: str = "",
         nord_password: str = "",
     ) -> Dict[str, Any]:
@@ -200,6 +227,10 @@ class WorkerCheckService:
         if worker_service_urls:
             self.worker_service_urls = [
                 str(u).strip().rstrip("/") for u in worker_service_urls if str(u).strip()
+            ]
+        if proxy_server_urls is not None:
+            self.proxy_server_urls = [
+                str(u).strip().rstrip("/") for u in proxy_server_urls if str(u).strip()
             ]
         dm_inputs: List[str] = []
         if docker_manager_url:
@@ -221,6 +252,7 @@ class WorkerCheckService:
                 "timeout_seconds": max(5, int(timeout_seconds)),
                 "worker_service_urls": self.worker_service_urls,
                 "docker_manager_urls": self.docker_manager_urls,
+                "proxy_server_urls": self.proxy_server_urls,
                 "nord_username": clean_nord_user,
                 "nord_password": clean_nord_pass,
             })
@@ -244,27 +276,24 @@ class WorkerCheckService:
                 with open(accounts_file, "w", encoding="utf-8") as f:
                     f.write("\n".join(pending_all) + "\n")
 
-                if use_proxy:
-                    # Chi dung NordVPN US theo tai khoan cau hinh tu Manager/vpn_config.json
-                    self._rotator = VPNToProxyManager(
-                        config_path=VPN_CONFIG_FILE,
-                        proxy_count=FIXED_REPORTED_THREADS,
-                        nord_username=clean_nord_user,
-                        nord_password=clean_nord_pass,
-                    )
-                    effective_proxies = self._rotator.start()
-                    if not effective_proxies and self._rotator.last_error:
-                        self._last_error = self._rotator.last_error
-                        if "407" in self._rotator.last_error:
-                            raise RuntimeError(self._rotator.last_error)
-                else:
-                    self._rotator = None
-                    effective_proxies = []
+                ps_path = os.path.join(DATA_DIR, "proxy_servers.json")
+                with open(ps_path, "w", encoding="utf-8") as f:
+                    json.dump(self.proxy_server_urls if use_proxy else [], f, ensure_ascii=False)
+                wid_val = str(worker_id or "").strip() or os.environ.get("RENDER_EXTERNAL_URL", "").strip() or os.environ.get("RENDER_SERVICE_NAME", "").strip()
+                if wid_val:
+                    with open(os.path.join(DATA_DIR, "worker_id.txt"), "w", encoding="utf-8") as f:
+                        f.write(wid_val)
+
+                effective_proxies = [
+                    str(p).strip() for p in (proxies or []) if str(p).strip()
+                ] if use_proxy else []
 
                 proxy_file = os.path.join(DATA_DIR, "current_proxies.txt")
                 with open(proxy_file, "w", encoding="utf-8") as f:
                     if effective_proxies:
                         f.write("\n".join(effective_proxies) + "\n")
+
+                has_any_proxy = bool(use_proxy and (self.proxy_server_urls or effective_proxies))
 
                 runtime_cfg = RuntimeConfig(
                     accounts_file=accounts_file,
@@ -272,7 +301,7 @@ class WorkerCheckService:
                     output_dir=RUNNER_OUTPUT_DIR,
                     output=_build_output_paths(RUNNER_OUTPUT_DIR),
                     client_id=self._resolve_client_id(),
-                    use_proxy=bool(use_proxy and effective_proxies),
+                    use_proxy=has_any_proxy,
                     headless=True,
                     worker_rest_seconds=1,
                     timeout_seconds=max(5, int(timeout_seconds)),
@@ -294,15 +323,9 @@ class WorkerCheckService:
                 self._last_error = str(exc)
                 # Thu hoi ngay batch vua nhan neu khoi tao that bai de tranh kẹt pending cuc bo
                 try:
-                    self.outbox.remove_pending_emails({extract_email(a) or "" for a in clean_accounts})
+                    self.outbox.remove_pending_emails({extract_account_key(a) or "" for a in clean_accounts})
                 except Exception:
                     pass
-                if self._rotator is not None:
-                    try:
-                        self._rotator.stop()
-                    except Exception:
-                        pass
-                    self._rotator = None
                 raise
 
             return {
@@ -470,18 +493,20 @@ class WorkerCheckService:
                 self._last_error = str(exc)
                 self._state = "error"
         finally:
-            if self._rotator is not None:
-                try:
-                    self._rotator.stop()
-                except Exception:
-                    pass
-                self._rotator = None
             self._runner = None
             gc.collect()
-            # Kiem tra neu trong luc chay co them tai khoan moi duoc day vao pending
+            # Neu gap ERROR hoac van con pending_accounts -> cho nhip ngan 5s roi tu dong chay lai
             if not self.stop_event.is_set() and not self._task_stop_event.is_set() and self.outbox.load_pending_accounts():
-                logger.info("Con tai khoan moi trong pending_accounts, tu dong chay tiep...")
-                self._resume_pending_if_any()
+                if self._state == "error":
+                    logger.warning("Worker gap ERROR nhung van con pending, tu dong thu lai sau 5s...")
+                    self.stop_event.wait(5.0)
+                    with self._lock:
+                        self._last_error = ""
+                        self._state = "stopped"
+                else:
+                    logger.info("Con tai khoan moi trong pending_accounts, tu dong chay tiep...")
+                if not self.stop_event.is_set() and not self._task_stop_event.is_set():
+                    self._resume_pending_if_any()
 
     def stop_task(self, shutdown_server: bool = False) -> None:
         self._task_stop_event.set()
@@ -498,12 +523,6 @@ class WorkerCheckService:
             remaining = self.outbox.load_pending_accounts()
             if remaining:
                 self.outbox.remove_pending_emails({extract_account_key(a) or "" for a in remaining})
-        if self._rotator is not None:
-            try:
-                self._rotator.stop()
-            except Exception:
-                pass
-            self._rotator = None
         with self._lock:
             self._last_error = ""
             self._state = "stopped"
@@ -553,11 +572,13 @@ class WorkerCheckHandler(BaseHTTPRequestHandler):
                     accounts=body.get("accounts", []),
                     proxies=body.get("proxies", []),
                     use_proxy=bool(body.get("use_proxy", True)),
-                    thread_count=int(body.get("thread_count", 3)),
+                    thread_count=int(body.get("thread_count", 10)),
                     timeout_seconds=int(body.get("timeout_seconds", 15)),
                     worker_service_urls=body.get("worker_service_urls"),
                     docker_manager_url=body.get("docker_manager_url"),
                     docker_manager_urls=body.get("docker_manager_urls"),
+                    proxy_server_urls=body.get("proxy_server_urls"),
+                    worker_id=str(body.get("worker_id", "")),
                     nord_username=str(body.get("nord_username", "")),
                     nord_password=str(body.get("nord_password", "")),
                 )

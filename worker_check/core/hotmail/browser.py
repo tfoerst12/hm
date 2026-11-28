@@ -144,9 +144,17 @@ def _extract_amc_ms_cv(response: requests.Response) -> str | None:
         if match:
             return match.group(1).strip()
 
-    for cookie in response.cookies:
-        if cookie.name.lower() == "amc-ms-cv":
-            return cookie.value.strip()
+    cookies_obj = getattr(response, "cookies", None)
+    if cookies_obj is not None:
+        if hasattr(cookies_obj, "items"):
+            for k, v in cookies_obj.items():
+                if str(k).lower() == "amc-ms-cv" and v:
+                    return str(v).strip()
+        for cookie in cookies_obj:
+            name = getattr(cookie, "name", None)
+            value = getattr(cookie, "value", None)
+            if name and str(name).lower() == "amc-ms-cv" and value:
+                return str(value).strip()
 
     return None
 
