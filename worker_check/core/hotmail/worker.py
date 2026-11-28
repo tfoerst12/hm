@@ -403,13 +403,6 @@ def _rotate_login_proxy(
     return True
 
 
-def _too_many_retry_limit(message: str | None) -> int:
-    lower = str(message or "").lower()
-    if "too many incorrect" in lower or "bad user credential" in lower:
-        return 1
-    return 3
-
-
 def authenticate_with_retry(
     email: str,
     password: str,
@@ -439,6 +432,7 @@ def authenticate_with_retry(
         LOGIN_SUCCESS,
         LOGIN_WRONG_PASS,
         LOGIN_NOT_EXIST,
+        LOGIN_TOO_MANY,
         LOGIN_ACCOUNT_LOCKED,
         LOGIN_NOT_ACCESS_TOKEN,
     }
@@ -447,7 +441,6 @@ def authenticate_with_retry(
     total_attempts = len(base_attempts)
     max_help_us_retries = 3
     help_us_retries = 0
-    too_many_retries = 0
     max_network_retries = max(total_attempts, 4)
     network_retries = 0
     idx = 0
@@ -503,19 +496,10 @@ def authenticate_with_retry(
             idx += 1
             continue
 
-        # Neu bi TooManyRequests va dang bat proxy -> doi IP moi + nghi nhip ngan tranh rate-limit roi thu lai
-        if status == LOGIN_TOO_MANY and proxy_enabled and too_many_retries < _too_many_retry_limit(last_message):
-            too_many_retries += 1
-            if not _rotate_login_proxy(proxy_client, lease_holder, base_attempts, idx, total_attempts, proxy):
-                break
-            time.sleep(random.uniform(0.9, 1.8))
-            idx += 1
-            continue
-
         should_retry = (
             proxy_enabled
             and status not in non_retry_statuses
-            and status not in (LOGIN_HELP_US, LOGIN_TOO_MANY)
+            and status != LOGIN_HELP_US
             and _is_retryable_network_error(message)
             and network_retries < max_network_retries
         )

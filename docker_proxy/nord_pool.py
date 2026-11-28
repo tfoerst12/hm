@@ -22,6 +22,7 @@ logger = logging.getLogger("DockerProxyPool")
 
 NORD_API_BASE = "https://api.nordvpn.com/v1"
 CATALOG_REFRESH_INTERVAL_SECONDS = 1800.0
+BATCH_ROTATE_INTERVAL_SECONDS = 180.0
 API_429_COOLDOWN_INITIAL = 120.0
 API_429_COOLDOWN_MAX = 900.0
 COUNTRY_FALLBACK = {
@@ -39,7 +40,7 @@ def load_proxy_config(config_path: str) -> Dict[str, Any]:
         "nord_password": "",
         "nord_base_port": 8001,
         "nord_proxy_count": 300,
-        "nord_refill_threshold": 100,
+        "batch_rotate_seconds": 180,
         "nord_default_country": "US",
         "lease_ttl_seconds": 120,
         "expose_local_ports": False,
@@ -62,9 +63,9 @@ def load_proxy_config(config_path: str) -> Dict[str, Any]:
             cfg["nord_proxy_count"] = max(1, int(os.environ["NORD_PROXY_COUNT"]))
         except Exception:
             pass
-    if os.environ.get("NORD_REFILL_THRESHOLD"):
+    if os.environ.get("NORD_BATCH_ROTATE_SECONDS"):
         try:
-            cfg["nord_refill_threshold"] = max(0, int(os.environ["NORD_REFILL_THRESHOLD"]))
+            cfg["batch_rotate_seconds"] = max(10, int(os.environ["NORD_BATCH_ROTATE_SECONDS"]))
         except Exception:
             pass
     if os.environ.get("EXPOSE_LOCAL_PORTS") in ("1", "true", "TRUE", "yes"):
@@ -111,7 +112,7 @@ def parse_nord_server_record(s: Dict[str, Any], default_country: str = "US") -> 
 
 
 class NordProxyPool:
-    """Quan ly 300 slot proxy NordVPN US, dung lan luot va chi tao bu khi con <= 100 IP san sang."""
+    """Quan ly co dinh 300 slot proxy NordVPN US; sau moi 3 phut (180s) doi toan bo sang 300 IP moi."""
 
     def __init__(self, config_path: str, data_dir: str) -> None:
         self.config_path = config_path
@@ -124,8 +125,7 @@ class NordProxyPool:
         self._load_persisted_nord()
 
         self.slot_count = max(1, int(self.cfg.get("nord_proxy_count", 300) or 300))
-        raw_thresh = int(self.cfg.get("nord_refill_threshold", 100) or 100)
-        self.refill_threshold = min(self.slot_count - 1, max(1, raw_thresh)) if self.slot_count > 1 else 0
+        self.batch_rotate_seconds = max(10.0, float(self.cfg.get("batch_rotate_seconds", BATCH_ROTATE_INTERVAL_SECONDS) or BATCH_ROTATE_INTERVAL_SECONDS))
         self.base_port = int(self.cfg.get("nord_base_port", 8001) or 8001)
         self.country = str(self.cfg.get("nord_default_country", "US") or "US").strip().upper()
         self.lease_ttl = max(30.0, float(self.cfg.get("lease_ttl_seconds", 120) or 120))
@@ -152,6 +152,7 @@ class NordProxyPool:
             for i in range(self.slot_count)
         ]
         self._lease_cursor = 0
+        self._batch_created_at = 0.0
         self._catalog: List[Dict[str, Any]] = []
         self._catalog_cursor = 0
         self._catalog_fetched_at = 0.0
@@ -168,7 +169,7 @@ class NordProxyPool:
 
         self._load_persisted_catalog()
         with self._lock:
-            self._assign_empty_slots_locked()
+            self._maybe_rotate_batch_by_time_locked()
 
         self._bg_thread = threading.Thread(target=self._replenisher_loop, daemon=True, name="NordPoolReplenisher")
         self._bg_thread.start()
@@ -387,8 +388,7 @@ class NordProxyPool:
     def _fill_reserve_and_slots(self) -> None:
         self._refresh_catalog_from_api(force=False)
         with self._lock:
-            all_empty = all(s["status"] == "empty" or not s.get("proxy_hostname") for s in self.slots)
-            self._maybe_batch_refill_locked(force=all_empty, count_rotation=(self.total_leases > 0))
+            self._maybe_rotate_batch_by_time_locked()
 
     def _assign_node(self, slot: Dict[str, Any], node: Dict[str, Any]) -> bool:
         ip = str(node.get("station_ip", "") or "").strip()
@@ -443,23 +443,8 @@ class NordProxyPool:
                 break
         return None
 
-    def _retire_slot_locked(self, slot: Dict[str, Any]) -> None:
-        """Danh dau slot da dung xong (chua tao IP moi ngay de giam tan suat doi IP)."""
-        old_ip = str(slot.get("station_ip", "") or "").strip()
-        old_host = str(slot.get("proxy_hostname", "") or "").strip().lower()
-        if old_ip or old_host:
-            self._record_used_ip(old_ip, old_host)
-        slot["proxy_hostname"] = ""
-        slot["station_ip"] = ""
-        slot["leased_by"] = ""
-        slot["leased_at"] = 0.0
-        slot["status"] = "empty"
-
-    def _maybe_batch_refill_locked(self, force: bool = False, count_rotation: bool = True) -> int:
-        """Chi nap bu hang loat cac slot da dung khi so proxy san sang giam con <= refill_threshold (100)."""
-        ready_count = sum(1 for s in self.slots if s["status"] == "ready" and s.get("proxy_hostname"))
-        if not force and ready_count > self.refill_threshold:
-            return 0
+    def _rotate_full_batch_locked(self, count_rotation: bool = True) -> int:
+        """Doi toan bo 300 slot sang 300 IP moi hoan toan tu catalog cache sau moi chu ky 3 phut."""
         if not self._catalog:
             self._lock.release()
             try:
@@ -468,34 +453,67 @@ class NordProxyPool:
                 self._lock.acquire()
         if not self._catalog:
             return 0
+
+        for slot in self.slots:
+            old_ip = str(slot.get("station_ip", "") or "").strip()
+            old_host = str(slot.get("proxy_hostname", "") or "").strip().lower()
+            if old_ip or old_host:
+                self._record_used_ip(old_ip, old_host)
+            slot["proxy_hostname"] = ""
+            slot["station_ip"] = ""
+            slot["leased_by"] = ""
+            slot["leased_at"] = 0.0
+            slot["status"] = "empty"
+
         filled = self._assign_empty_slots_locked()
         if filled > 0:
+            self._batch_created_at = time.time()
+            self._lease_cursor = 0
             if count_rotation:
                 self.total_rotations += filled
-            logger.info("Da nap bu %d proxy (ready: %d/%d).", filled, sum(1 for s in self.slots if s["status"] == "ready"), self.slot_count)
+            logger.info("Da doi lo moi %d/%d IP NordVPN (chu ky %.0fs).", filled, self.slot_count, self.batch_rotate_seconds)
         return filled
+
+    def _maybe_rotate_batch_by_time_locked(self) -> int:
+        """Khoi tao 300 slot luc ban dau va chi doi sang 300 IP moi khi da du 3 phut (180s)."""
+        now = time.time()
+        empty_count = sum(1 for s in self.slots if s["status"] == "empty" or not s.get("proxy_hostname"))
+        if empty_count == self.slot_count:
+            if not self._catalog:
+                return 0
+            filled = self._assign_empty_slots_locked()
+            if filled > 0:
+                self._batch_created_at = now
+                self._lease_cursor = 0
+                logger.info("Da khoi tao co dinh %d/%d proxy NordVPN (doi moi sau %.0fs).", filled, self.slot_count, self.batch_rotate_seconds)
+            return filled
+
+        if self._batch_created_at <= 0.0:
+            self._batch_created_at = now
+        if (now - self._batch_created_at) >= self.batch_rotate_seconds:
+            return self._rotate_full_batch_locked(count_rotation=True)
+
+        if empty_count > 0:
+            return self._assign_empty_slots_locked()
+        return 0
 
     def _reclaim_expired_locked(self) -> int:
         now = time.time()
         reclaimed = 0
         for slot in self.slots:
             if slot["status"] == "leased" and slot["leased_at"] > 0 and (now - slot["leased_at"]) > self.lease_ttl:
-                self._retire_slot_locked(slot)
+                slot["status"] = "ready" if slot.get("proxy_hostname") else "empty"
+                slot["leased_by"] = ""
+                slot["leased_at"] = 0.0
                 reclaimed += 1
-        if reclaimed > 0:
-            self._maybe_batch_refill_locked(force=False)
         return reclaimed
 
     def lease_proxies(self, count: int = 3, worker_id: str = "") -> List[Dict[str, Any]]:
-        """Cap lan luot `count` proxy chua dung theo thu tu vong tron 0..299."""
+        """Cap lan luot `count` proxy trong lo 300 IP co dinh theo thu tu vong tron."""
         need = max(1, min(int(count or 1), self.slot_count))
         with self._lock:
             self._reclaim_expired_locked()
-            ready_now = sum(1 for s in self.slots if s["status"] == "ready" and s.get("proxy_hostname"))
-            if ready_now == 0:
-                self._maybe_batch_refill_locked(force=True)
-            elif ready_now <= self.refill_threshold:
-                self._maybe_batch_refill_locked(force=False)
+            self._maybe_rotate_batch_by_time_locked()
 
             leased: List[Dict[str, Any]] = []
             now = time.time()
@@ -523,13 +541,11 @@ class NordProxyPool:
                         "country": slot["country"],
                         "city": slot["city"],
                     })
-
-            if sum(1 for s in self.slots if s["status"] == "ready") <= self.refill_threshold:
-                self._replenish_event.set()
             return leased
 
     def release_proxies(self, slot_ids: List[int], rotate: bool = True) -> Dict[str, Any]:
-        """Danh dau slot da dung xong; chi nap bu hang loat khi con <= 100 IP san sang."""
+        """Tra slot ve ready trong cung lo 300 IP co dinh; chi doi sang 300 IP moi khi du 3 phut."""
+        _ = rotate
         released_slots: List[Dict[str, Any]] = []
         with self._lock:
             for raw_id in slot_ids:
@@ -540,20 +556,17 @@ class NordProxyPool:
                 if sid < 0 or sid >= len(self.slots):
                     continue
                 slot = self.slots[sid]
-                if rotate:
-                    self._retire_slot_locked(slot)
-                else:
-                    slot["status"] = "ready" if slot.get("proxy_hostname") else "empty"
-                    slot["leased_by"] = ""
-                    slot["leased_at"] = 0.0
+                slot["status"] = "ready" if slot.get("proxy_hostname") else "empty"
+                slot["leased_by"] = ""
+                slot["leased_at"] = 0.0
                 released_slots.append({
                     "slot_id": sid,
                     "station_ip": slot.get("station_ip", ""),
                     "proxy_hostname": slot.get("proxy_hostname", ""),
                     "status": slot["status"],
                 })
-            refilled = self._maybe_batch_refill_locked(force=False) if rotate else 0
-        return {"rotated": refilled, "retired": len(released_slots), "slots": released_slots}
+            batch_rotated = self._maybe_rotate_batch_by_time_locked()
+        return {"rotated": batch_rotated, "retired": len(released_slots), "slots": released_slots}
 
     def get_status(self) -> Dict[str, Any]:
         with self._lock:
@@ -562,6 +575,7 @@ class NordProxyPool:
             rotating = sum(1 for s in self.slots if s["status"] == "rotating")
             u, p = self.get_credentials()
             active_ips_list = [s["station_ip"] for s in self.slots if s.get("station_ip")]
+            batch_age = round(max(0.0, time.time() - self._batch_created_at), 1) if self._batch_created_at > 0 else 0.0
             return {
                 "status": "online",
                 "state": "ready" if ready > 0 or leased > 0 else "initializing",
@@ -569,7 +583,8 @@ class NordProxyPool:
                 "ready_slots": ready,
                 "leased_slots": leased,
                 "rotating_slots": rotating,
-                "refill_threshold": self.refill_threshold,
+                "batch_rotate_seconds": int(self.batch_rotate_seconds),
+                "batch_age_seconds": batch_age,
                 "unique_active_ips": len(set(active_ips_list)),
                 "duplicate_active_ips": len(active_ips_list) - len(set(active_ips_list)),
                 "reserve_count": max(0, len(self._catalog) - len(active_ips_list)),
@@ -587,13 +602,13 @@ class NordProxyPool:
             return [dict(s) for s in self.slots]
 
     def _replenisher_loop(self) -> None:
-        # Khoi tao ngay 100 slot proxy khi container vua bat dau chay
+        # Khoi tao ngay 300 slot proxy khi container vua bat dau chay
         try:
             self._fill_reserve_and_slots()
         except Exception:
             pass
         while not self._stop_event.is_set():
-            self._replenish_event.wait(timeout=15.0)
+            self._replenish_event.wait(timeout=5.0)
             self._replenish_event.clear()
             if self._stop_event.is_set():
                 break
@@ -602,7 +617,7 @@ class NordProxyPool:
                     self._reclaim_expired_locked()
                 self._fill_reserve_and_slots()
             except Exception as exc:
-                logger.debug("Loi nap them pool proxy: %s", exc)
+                logger.debug("Loi cap nhat pool proxy: %s", exc)
 
     def stop(self) -> None:
         self._stop_event.set()
