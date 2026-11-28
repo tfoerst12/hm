@@ -1,3 +1,5 @@
+from dataclasses import replace
+import json
 import multiprocessing
 import os
 import queue
@@ -206,6 +208,12 @@ class HotmailRunner:
         if proxies:
             return
         data_dir = os.path.dirname(str(self.runtime_config.proxy_file or ""))
+        try:
+            from vpn_proxy_client import load_proxy_servers_from_disk
+            if load_proxy_servers_from_disk(data_dir=data_dir):
+                return
+        except ImportError:
+            pass
         ps_file = os.path.join(data_dir, "proxy_servers.json") if data_dir else ""
         if ps_file and os.path.exists(ps_file):
             try:
@@ -214,9 +222,8 @@ class HotmailRunner:
                         return
             except Exception:
                 pass
-        if not proxies:
-            self.log(format_log("WARN", "Khong co proxy hoac docker_proxy, tu dong chuyen sang chay truc tiep"))
-            self.runtime_config.use_proxy = False
+        self.log(format_log("WARN", "Khong co proxy hoac docker_proxy, tu dong chuyen sang chay truc tiep"))
+        self.runtime_config = replace(self.runtime_config, use_proxy=False)
 
     def _spawn_worker(self):
         if self._stop_event is None:
