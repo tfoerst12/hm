@@ -247,6 +247,10 @@ class WorkerCheckService:
                         nord_password=clean_nord_pass,
                     )
                     effective_proxies = self._rotator.start()
+                    if not effective_proxies and self._rotator.last_error:
+                        self._last_error = self._rotator.last_error
+                        if "407" in self._rotator.last_error:
+                            raise RuntimeError(self._rotator.last_error)
                 else:
                     self._rotator = None
                     effective_proxies = []

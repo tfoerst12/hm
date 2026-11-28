@@ -203,15 +203,27 @@ class ProxyCore:
             else:
                 dh, dp = target.split(":", 1)[0], 80
 
-            try:
-                ur, uw = await self._connect_upstream(dh, dp)
-            except Exception:
-                if self.on_failure:
-                    self.on_failure(self.listen_port)
+            last_err: Optional[Exception] = None
+            for attempt in range(3):
+                try:
+                    ur, uw = await self._connect_upstream(dh, dp)
+                    last_err = None
+                    break
+                except Exception as exc:
+                    last_err = exc
+                    logger.warning("[Proxy :%d] Loi upstream %s:%s (%s)", self.listen_port, self.upstream_host, self.upstream_port, exc)
+                    if "407" in str(exc):
+                        break
+                    if self.on_failure and attempt < 2:
+                        self.on_failure(self.listen_port)
+                    else:
+                        break
+
+            if last_err is not None:
                 if self.allow_direct_fallback:
                     ur, uw = await asyncio.wait_for(asyncio.open_connection(dh, dp), timeout=8.0)
                 else:
-                    raise
+                    raise last_err
 
             if method == "CONNECT":
                 cw.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -223,10 +235,11 @@ class ProxyCore:
             _, pending = await asyncio.wait([t1, t2], return_when=asyncio.FIRST_COMPLETED)
             for p in pending:
                 p.cancel()
-        except Exception:
+        except Exception as exc:
             if not established:
                 try:
-                    cw.write(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                    msg = f"Proxy Error: {exc}"
+                    cw.write(f"HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{msg}".encode("utf-8", errors="ignore"))
                     await cw.drain()
                 except Exception:
                     pass
@@ -281,10 +294,55 @@ class VPNToProxyManager:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
+        self.last_error: str = ""
 
         self.proxies: List[str] = [
             f"http://127.0.0.1:{self.base_port + i}" for i in range(self.proxy_count)
         ]
+
+    def _preflight_verify_nord(self) -> bool:
+        """Kiem tra nhanh ket noi + xac thuc NordVPN truoc khi mo 5 cong proxy."""
+        if not self.pool:
+            return False
+        b64 = base64.b64encode(f"{self.nord_user}:{self.nord_pass}".encode()).decode()
+
+        async def _probe_one(node: Dict[str, Any]) -> Tuple[bool, str]:
+            ctx = ssl.create_default_context()
+            r, w = await asyncio.wait_for(
+                asyncio.open_connection(node["host"], node["port"], ssl=ctx, server_hostname=node["host"]),
+                timeout=6.0,
+            )
+            try:
+                req = (
+                    "CONNECT login.microsoftonline.com:443 HTTP/1.1\r\n"
+                    f"Host: login.microsoftonline.com:443\r\nProxy-Authorization: Basic {b64}\r\n"
+                    "User-Agent: Mozilla/5.0\r\n\r\n"
+                )
+                w.write(req.encode())
+                await w.drain()
+                line = await asyncio.wait_for(r.readline(), timeout=6.0)
+                text = line.decode("utf-8", errors="ignore").strip()
+                if b"200" in line:
+                    return True, text
+                return False, text
+            finally:
+                w.close()
+
+        for node in list(self.pool[:4]):
+            try:
+                ok, info = asyncio.run(_probe_one(node))
+                if ok:
+                    self.last_error = ""
+                    return True
+                if "407" in info:
+                    self.last_error = "NordVPN tu choi tai khoan (407). Vui long dung Service Credentials trong Nord Account -> Set up NordVPN manually."
+                    logger.error(self.last_error)
+                    return False
+                logger.warning("Node NordVPN %s tra ve %s, thu node khac...", node["host"], info)
+            except Exception as exc:
+                logger.warning("Node NordVPN %s loi ket noi (%s), thu node khac...", node["host"], exc)
+        self.last_error = "Khong ket noi duoc toi cac node NordVPN US."
+        return False
 
     def _refresh_pool(self) -> None:
         if not (self.nord_user and self.nord_pass):
@@ -346,9 +404,13 @@ class VPNToProxyManager:
             logger.warning("Chua cau hinh nord_username/nord_password, khong khoi dong proxy NordVPN.")
             return []
         self._stop_event.clear()
+        self.last_error = ""
         self._refresh_pool()
         if not self.pool:
-            logger.warning("Khong lay duoc danh sach server NordVPN US.")
+            self.last_error = "Khong lay duoc danh sach server NordVPN US."
+            logger.warning(self.last_error)
+            return []
+        if not self._preflight_verify_nord():
             return []
 
         ready = threading.Event()
