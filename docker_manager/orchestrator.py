@@ -324,8 +324,15 @@ class DockerManagerOrchestrator:
             node.cooldown_until = time.time() + 300.0
             return 0
 
-        with ThreadPoolExecutor(max_workers=len(slices)) as ex:
-            counts = list(ex.map(_send_one, slices))
+        # Giao dan cach nhe de tranh 10 worker cung dap vao NordVPN trong 1 tich tac gay khoa 407
+        def _send_staggered(idx_pair: tuple[int, tuple[WorkerNodeState, List[str]]]) -> int:
+            idx_w, pair_w = idx_pair
+            if idx_w > 0:
+                time.sleep(min(idx_w * 0.5, 4.0))
+            return _send_one(pair_w)
+
+        with ThreadPoolExecutor(max_workers=min(4, len(slices))) as ex:
+            counts = list(ex.map(_send_staggered, enumerate(slices)))
         return sum(counts)
 
     def pull_and_ack_all(self) -> int:
@@ -398,7 +405,7 @@ class DockerManagerOrchestrator:
                 except Exception:
                     pass
                 node.state = "stopped"
-                node.cooldown_until = time.time() + 30.0
+                node.cooldown_until = time.time() + 60.0
                 logger.warning("Worker %s o trang thai ERROR, gui /stop de reset va thu hoi tai khoan.", node.url)
             elif node.is_online and node.state in ("idle", "completed", "stopped"):
                 out_pending = int(node.outbox_counts.get("pending_accounts", 0))

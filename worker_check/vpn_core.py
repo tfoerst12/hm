@@ -162,6 +162,14 @@ class ProxyCore:
                         pass
                 err_str = str(exc)
                 if "407" in err_str:
+                    if self.on_upstream_failure and attempt < 2:
+                        await asyncio.sleep(1.0 * (attempt + 1))
+                        try:
+                            recovered = await self.on_upstream_failure(self.listen_port, err_str)
+                            if recovered:
+                                continue
+                        except Exception:
+                            pass
                     raise
 
                 # Chuyen ngay sang node NordVPN moi neu day la lan thu 1 hoac 2
@@ -405,9 +413,21 @@ class ProxyCore:
                 except Exception:
                     pass
 
+        tasks = [
+            asyncio.create_task(forward(c_reader, u_writer)),
+            asyncio.create_task(forward(u_reader, c_writer)),
+        ]
         try:
-            await asyncio.gather(forward(c_reader, u_writer), forward(u_reader, c_writer))
+            await asyncio.wait(tasks, return_when=asyncio.ALL_COMPLETED)
+        except asyncio.CancelledError:
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
         finally:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
             for w in (u_writer, c_writer):
                 try:
                     w.close()

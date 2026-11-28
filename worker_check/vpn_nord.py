@@ -272,7 +272,7 @@ class ProxyHealthMonitor:
             self.proxy_meta[port]["status"] = "DEAD"
 
         healed = False
-        if self.recover_callback and "407" not in message:
+        if self.recover_callback:
             stat["status"] = "RECOVERING"
             if port in self.proxy_meta:
                 self.proxy_meta[port]["status"] = "RECOVERING"

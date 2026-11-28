@@ -90,7 +90,7 @@ class VPNToProxyManager:
             proxies=self.proxies,
             proxy_meta=self.proxy_meta,
             recover_callback=self._recover_port,
-            interval=20.0,
+            interval=45.0,
         )
 
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -270,11 +270,13 @@ class VPNToProxyManager:
                 if node:
                     self._apply_node_to_port(port, node)
 
-            # Kiem tra nhanh cong dau tien (thu toi da 2 node US khac nhau truoc khi ket luan 407)
+            # Kiem tra cong dau tien voi jitter + backoff de tranh 407 tam thoi khi nhieu worker cung khoi dong
+            import random
+            await asyncio.sleep(random.uniform(0.3, 1.8))
             first_port = self.base_port
             verified_ok = False
             last_msg = ""
-            for probe_idx in range(2):
+            for probe_idx in range(3):
                 alive, _, msg = await check_proxy_alive(
                     host=self.listen_host,
                     port=first_port,
@@ -286,6 +288,8 @@ class VPNToProxyManager:
                     verified_ok = True
                     break
                 last_msg = msg
+                if "407" in msg:
+                    await asyncio.sleep(2.0 * (probe_idx + 1))
                 node = await self._next_node()
                 if not node:
                     break
@@ -296,7 +300,7 @@ class VPNToProxyManager:
                 self.last_error = (
                     f"NordVPN tu choi tai khoan (407) tai {host_used} "
                     f"(user_len={len(nord_user)}, pass_len={len(nord_pass)}). "
-                    f"Kiem tra Service Credentials trong Settings Manager hoac IP Render bi Nord chan."
+                    f"Co the tai khoan bi gioi han luot ket noi dong thoi hoac bi tam khoa."
                 )
                 return
             if not verified_ok:
@@ -343,6 +347,12 @@ class VPNToProxyManager:
                 for core in list(self.proxies.values()):
                     await core.stop()
                 self.proxies.clear()
+                current_t = asyncio.current_task()
+                pending = [t for t in asyncio.all_tasks() if t is not current_t and not t.done()]
+                for t in pending:
+                    t.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
 
             try:
                 loop.run_until_complete(_cleanup())
