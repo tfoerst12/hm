@@ -145,8 +145,16 @@ class DockerManagerLedger:
                 for item in items:
                     src_id = str(item.get("id", "")).strip()
                     em = str(item.get("email", "")).strip().lower()
+                    cat = str(item.get("category", "")).strip().lower()
                     if src_id:
                         ack_ids.append(src_id)
+                    if result_type == "non_ok" and cat == "stop":
+                        # Tai khoan bi dung giua chung khong duoc danh dau xong, tra ve pending de check lai
+                        if em in self.entries and self.entries[em].get("status") != "done":
+                            self.entries[em]["status"] = "pending"
+                            self.entries[em]["worker"] = ""
+                            self.entries[em]["dispatched_at"] = 0.0
+                        continue
                     if em and em not in self._outbox_emails:
                         row = dict(item)
                         row["id"] = str(uuid.uuid4())

@@ -37,25 +37,28 @@ _JUNK_DOMAINS = {
 }
 
 _BLACKLIST_PASSWORDS = {
+    "*none*",
     "not_used",
-    "password",
-    "pass",
-    "123456",
-    "12345678",
-    "123456789",
-    "qwerty",
-    "admin",
     "default",
     "null",
     "none",
     "unknown",
     "changeme",
-    "temp",
+    "empty",
     "tester",
 }
 
-_SINGLE_CHAR_HYPHEN_REGEX = re.compile(r"^[a-zA-Z0-9](-[a-zA-Z0-9]){2,}$")
-_SINGLE_CHAR_DOT_REGEX = re.compile(r"^[a-zA-Z0-9](\.[a-zA-Z0-9]){3,}$")
+_TYPO_TLDS = (".co", ".coma", ".comm", ".con")
+
+
+def _is_emoji_or_control(ch: str) -> bool:
+    cp = ord(ch)
+    if cp < 32 or cp == 127 or cp == 0xFFFD:
+        return True
+    # Loai bo emoji va ky hieu bieu cam, nhung giu lai ky tu co dau (Phap, Bo Dao Nha, Tho Nhi Ky, A Rap...)
+    if (0x1F000 <= cp <= 0x1FAFF) or (0x2600 <= cp <= 0x27BF):
+        return True
+    return False
 
 
 class MailFilter:
@@ -65,52 +68,23 @@ class MailFilter:
         )
         self.seen_emails: Set[str] = set()
         self._lock = threading.Lock()
-        self._load_seen_cache()
-
-    def _load_seen_cache(self) -> None:
-        """Doc danh sach email da tung xu ly tu file cache de chong trung lap."""
-        if os.path.exists(self.persistence_file):
-            try:
-                with open(self.persistence_file, "r", encoding="utf-8", errors="replace") as f:
-                    for line in f:
-                        email = line.strip().lower()
-                        if email:
-                            self.seen_emails.add(email)
-            except Exception:
-                pass
-
-    def _save_seen_cache(self, new_emails: List[str]) -> None:
-        """Luu them email moi vao file cache cuc bo."""
-        if not new_emails:
-            return
-        os.makedirs(os.path.dirname(self.persistence_file), exist_ok=True)
-        try:
-            with open(self.persistence_file, "a", encoding="utf-8") as f:
-                for email in new_emails:
-                    f.write(f"{email}\n")
-        except Exception:
-            pass
 
     @staticmethod
     def is_valid_password(pwd: str, username: str, email: str) -> bool:
         """Kiem tra mat khau co phai la mat khau thuc hop le khong."""
-        if not pwd or len(pwd) < 6 or len(pwd) > 128:
+        if not pwd or len(pwd) < 3 or len(pwd) > 128:
             return False
 
-        # Chi chap nhan 100% ky tu ASCII in duoc (32-126). Loai bo hoan toan emoji va unicode la
-        if not all(32 <= ord(c) <= 126 for c in pwd):
+        # Loai bo ky tu dieu khien va emoji, cho phep ky tu co dau cua cac ngon ngu thuc te
+        if any(_is_emoji_or_control(c) for c in pwd):
             return False
 
         pwd_lower = pwd.lower()
         if pwd_lower in _BLACKLIST_PASSWORDS:
             return False
 
-        # Mat khau trung hoan toan voi username hoac email la du lieu rac
-        if pwd_lower == username.lower() or pwd_lower == email.lower():
-            return False
-
-        # Mat khau chi gom 1 ky tu lap lai (vi du: '111111', 'aaaaaa')
-        if len(set(pwd)) <= 1:
+        # Chi loai bo truong hop mat khau trung nguyen dia chi email
+        if pwd_lower == email.lower():
             return False
 
         return True
@@ -127,32 +101,27 @@ class MailFilter:
 
         user, domain = parts[0].strip().lower(), parts[1].strip().lower()
 
-        # 1. Kiem tra do dai username (toi thieu 3 ky tu, toi da 64)
-        if len(user) < 3 or len(user) > 64:
+        # 1. Kiem tra do dai username (toi thieu 2 ky tu, toi da 64)
+        if len(user) < 2 or len(user) > 64:
             return None
 
-        # 2. Bat buoc bat dau va ket thuc bang chu cai hoac chu so
-        if not user[0].isalnum() or not user[-1].isalnum():
+        # 2. Bat dau bang chu/so, chi chua ky tu hop le cua email (cho phep ket thuc bang _, -, .)
+        if not user[0].isascii() or not user[0].isalnum():
+            return None
+        if not all(c.isascii() and (c.isalnum() or c in "._-+") for c in user):
             return None
 
-        # 3. Loai bo ky tu dac biet lien tiep
-        for s in ("..", "--", "__", ".-", "-.", "._", "_."):
-            if s in user:
-                return None
-
-        # 4. Loai bo mau spam chu cai don gach noi: j-u-y-f-a
-        if _SINGLE_CHAR_HYPHEN_REGEX.match(user) or _SINGLE_CHAR_DOT_REGEX.match(user):
+        # 3. Khong chap nhan username >= 3 ky tu chi gom 1 ky tu lap lai
+        if len(user) >= 3 and len(set(user)) <= 1:
             return None
 
-        # 5. Khong chap nhan username chi gom 1 ky tu lap lai
-        if len(set(user)) <= 1:
-            return None
-
-        # 6. Kiem tra domain
+        # 4. Kiem tra domain va loai bo ten mien rac / bi cat cut
         if domain in _JUNK_DOMAINS:
             return None
 
-        if domain.endswith(".co") and any(m in domain for m in ("hotmail", "outlook", "live", "yahoo", "gmail")):
+        if any(domain.endswith(t) for t in _TYPO_TLDS) and any(
+            m in domain for m in ("hotmail", "outlook", "live", "yahoo", "gmail")
+        ):
             return None
 
         if not re.match(r"^[a-zA-Z0-9-]+\.[a-zA-Z]{2,}(?:\.[a-zA-Z]{2,})?$", domain):
@@ -321,7 +290,7 @@ class MailFilter:
 
         domain_groups: Dict[str, List[str]] = {}
         target_accounts: List[str] = []
-        newly_seen: List[str] = []
+        batch_seen: Set[str] = set()
 
         total_valid = 0
         total_duplicate = 0
@@ -334,12 +303,11 @@ class MailFilter:
                     data_rac_lines.append(f"{email}:{password}")
                     continue
 
-                if email in self.seen_emails:
+                if email in batch_seen:
                     total_duplicate += 1
                     continue
 
-                self.seen_emails.add(email)
-                newly_seen.append(email)
+                batch_seen.add(email)
                 total_valid += 1
 
                 # Chi trich xuat dung chuan email:password de check, loai bo toan bo du thua
@@ -351,8 +319,7 @@ class MailFilter:
                 domain_groups[group_key].append(clean_entry)
                 target_accounts.append(clean_entry)
 
-            if newly_seen:
-                self._save_seen_cache(newly_seen)
+            self.seen_emails = batch_seen
 
         total_rac = len(data_rac_lines)
         return domain_groups, target_accounts, data_rac_lines, total_valid, total_duplicate, total_rac

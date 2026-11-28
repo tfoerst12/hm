@@ -41,6 +41,8 @@ class WorkerNodeState:
         self.uptime_seconds = 0.0
         self.outbox_counts: Dict[str, int] = {}
         self.dispatched_at = 0.0
+        self.last_progress_at = 0.0
+        self.last_progress_sig: Any = None
         self.consecutive_failures = 0
         self.quota_exhausted = False
         self.cooldown_until = 0.0
@@ -160,6 +162,17 @@ class DockerManagerOrchestrator:
                             node.total_accounts = int(data.get("total_accounts", 0))
                         node.uptime_seconds = float(data.get("uptime_seconds", 0.0))
                         node.last_seen = time.time()
+                        if not is_service:
+                            sig = (
+                                node.state,
+                                int(out.get("pending_accounts", 0)),
+                                int(out.get("outbox_ok", 0)),
+                                int(out.get("outbox_non_ok", 0)),
+                                node.total_accounts,
+                            )
+                            if node.last_progress_at == 0.0 or sig != node.last_progress_sig:
+                                node.last_progress_sig = sig
+                                node.last_progress_at = time.time()
                         return True
                 finally:
                     resp.close()
@@ -206,10 +219,14 @@ class DockerManagerOrchestrator:
         if not pending:
             return 0
 
+        now = time.time()
         with self._lock:
             idle_nodes = [
                 n for n in self.workers.values()
-                if n.is_online and not n.quota_exhausted and n.state in ("idle", "completed", "stopped")
+                if n.is_online
+                and not n.quota_exhausted
+                and now >= n.cooldown_until
+                and n.state in ("idle", "completed", "stopped")
             ]
             svc_urls = [
                 s.url for s in self.service_nodes.values() if not s.quota_exhausted
@@ -254,7 +271,10 @@ class DockerManagerOrchestrator:
                 try:
                     if resp.status_code == 200:
                         node.state = "running"
-                        node.dispatched_at = time.time()
+                        now_ts = time.time()
+                        node.dispatched_at = now_ts
+                        node.last_progress_at = now_ts
+                        node.last_progress_sig = None
                         self.ledger.mark_dispatched(node.url, batch)
                         return len(batch)
                 finally:
@@ -323,6 +343,17 @@ class DockerManagerOrchestrator:
             dead = False
             if node.quota_exhausted or (not node.is_online and node.consecutive_failures >= 1):
                 dead = True
+            elif node.is_online and node.state == "running":
+                ref_ts = node.last_progress_at or node.dispatched_at
+                if ref_ts > 0 and (time.time() - ref_ts) > 120.0:
+                    dead = True
+                    try:
+                        requests.post(f"{node.url}/stop", timeout=6.0)
+                    except Exception:
+                        pass
+                    node.state = "stopped"
+                    node.cooldown_until = time.time() + 45.0
+                    logger.warning("Worker %s bi treo RUNNING qua 120s khong tien trien, gui lenh /stop va thu hoi.", node.url)
             elif node.is_online and node.state in ("idle", "completed", "stopped"):
                 out_pending = int(node.outbox_counts.get("pending_accounts", 0))
                 out_non_ok = int(node.outbox_counts.get("outbox_non_ok", 0))
@@ -333,8 +364,10 @@ class DockerManagerOrchestrator:
                 cnt = self.ledger.reclaim_from_worker(node.url)
                 if cnt:
                     node.dispatched_at = 0.0
+                    node.last_progress_at = 0.0
+                    node.last_progress_sig = None
                     reclaimed_total += cnt
-                    logger.warning("Thu hoi %d tai khoan tu %s do het luu luong/gian doan.", cnt, node.url)
+                    logger.warning("Thu hoi %d tai khoan tu %s do het luu luong/treo/gian doan.", cnt, node.url)
         return reclaimed_total
 
     def run_cycle(self) -> None:

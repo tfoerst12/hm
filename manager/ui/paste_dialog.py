@@ -52,14 +52,19 @@ class FilterDispatchWorker(QThread):
                 with open(rac_path, "w", encoding="utf-8") as f:
                     f.write("\n".join(merged) + "\n")
 
+            sent_count = 0
             if check_accounts:
-                self.progress_signal.emit(f"Đang đánh thức và chia đều {len(check_accounts)} tài khoản...")
-                self.orchestrator.enqueue_accounts(check_accounts)
-                self.orchestrator.wake_all_workers(timeout=25.0)
-                self.orchestrator.wake_services(timeout=20.0)
-                self.orchestrator.dispatch_evenly()
+                self.progress_signal.emit(f"Đang gửi {len(check_accounts)} tài khoản lên Docker Manager...")
+                sent_count = self.orchestrator.enqueue_accounts(check_accounts)
+                if sent_count <= 0:
+                    self.progress_signal.emit("Đang đánh thức Docker Manager để gửi lại...")
+                    self.orchestrator.wake_all_workers(timeout=25.0)
+                    sent_count = self.orchestrator.dispatch_evenly()
 
-            msg = f"Hợp lệ: {valid_cnt} | Rác: {rac_cnt} | Trùng: {dup_cnt} | Đưa vào check: {len(check_accounts)}"
+            if check_accounts and sent_count <= 0:
+                msg = f"Hợp lệ: {valid_cnt} | Rác: {rac_cnt} | Trùng: {dup_cnt} | Chờ kết nối Docker Manager"
+            else:
+                msg = f"Hợp lệ: {valid_cnt} | Rác: {rac_cnt} | Trùng: {dup_cnt} | Đã gửi check: {sent_count}"
             self.finished_signal.emit(True, msg)
         except Exception as exc:
             self.finished_signal.emit(False, f"Lỗi xử lý: {exc}")

@@ -22,8 +22,8 @@ from typing import Any, Dict, List, Optional, Tuple
 logger = logging.getLogger("VPNToProxy")
 
 NORD_API_BASE = "https://api.nordvpn.com/v1"
-GEONODE_HTTP_API = "https://proxylist.geonode.com/api/proxy-list?limit=100&page=1&protocols=http&sort_by=lastChecked&sort_type=desc"
-PROXYSCRAPE_HTTP_API = "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=5000&country=all&ssl=all&anonymity=all"
+GEONODE_HTTP_API = "https://proxylist.geonode.com/api/proxy-list?limit=150&page=1&protocols=http&country={country}&sort_by=lastChecked&sort_type=desc"
+PROXYSCRAPE_HTTP_API = "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=5000&country={country}&ssl=all&anonymity=all"
 
 
 def load_vpn_config(config_path: str) -> Dict[str, Any]:
@@ -34,7 +34,8 @@ def load_vpn_config(config_path: str) -> Dict[str, Any]:
         "nord_password": "",
         "nord_base_port": 8001,
         "nord_proxy_count": 5,
-        "nord_default_country": "",
+        "nord_default_country": "US",
+        "free_default_country": "US",
         "rotate_interval_seconds": 12,
         "allow_direct_fallback": True,
     }
@@ -120,21 +121,27 @@ def fetch_nord_servers(count: int = 25, country_code: str = "") -> List[Dict[str
     return out
 
 
-def fetch_free_http_proxies(limit: int = 60) -> List[Dict[str, Any]]:
-    """Lay nguon HTTP proxy mien phi tu Geonode + ProxyScrape khi khong co Nord credentials."""
+def fetch_free_http_proxies(limit: int = 60, country_code: str = "US") -> List[Dict[str, Any]]:
+    """Lay nguon HTTP proxy mien phi chi theo ma quoc gia (mac dinh US) tu Geonode + ProxyScrape."""
+    target_cc = (country_code or "US").strip().upper()
     nodes: List[Dict[str, Any]] = []
     seen = set()
-    for api_url, parser_type in ((GEONODE_HTTP_API, "json"), (PROXYSCRAPE_HTTP_API, "text")):
+    geonode_url = GEONODE_HTTP_API.format(country=target_cc)
+    proxyscrape_url = PROXYSCRAPE_HTTP_API.format(country=target_cc)
+    for api_url, parser_type in ((geonode_url, "json"), (proxyscrape_url, "text")):
         try:
             req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=6) as resp:
+            with urllib.request.urlopen(req, timeout=8) as resp:
                 raw = resp.read().decode("utf-8", errors="ignore")
                 if parser_type == "json":
                     for it in json.loads(raw).get("data", []):
+                        item_cc = str(it.get("country") or "").strip().upper()
+                        if target_cc and item_cc != target_cc:
+                            continue
                         h, p = it.get("ip"), it.get("port")
                         if h and p and f"{h}:{p}" not in seen:
                             seen.add(f"{h}:{p}")
-                            nodes.append({"host": str(h), "port": int(p), "user": "", "pass": "", "ip": str(h)})
+                            nodes.append({"host": str(h), "port": int(p), "user": "", "pass": "", "ip": str(h), "country": item_cc or target_cc})
                 else:
                     for ln in raw.splitlines():
                         ln = ln.strip()
@@ -142,7 +149,7 @@ def fetch_free_http_proxies(limit: int = 60) -> List[Dict[str, Any]]:
                             h, p = ln.split(":", 1)
                             if p.isdigit():
                                 seen.add(ln)
-                                nodes.append({"host": h, "port": int(p), "user": "", "pass": "", "ip": h})
+                                nodes.append({"host": h, "port": int(p), "user": "", "pass": "", "ip": h, "country": target_cc})
         except Exception:
             pass
         if len(nodes) >= limit:
@@ -241,6 +248,13 @@ class ProxyCore:
                 if not ln or ln in (b"\r\n", b"\n"):
                     break
 
+            if target == "/__rotate_ip":
+                if self.on_failure:
+                    self.on_failure(self.listen_port)
+                cw.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                await cw.drain()
+                return
+
             if method == "CONNECT":
                 dh, dp_s = target.split(":", 1) if ":" in target else (target, "443")
                 dp = int(dp_s)
@@ -312,7 +326,8 @@ class VPNToProxyManager:
         self.listen_host = str(self.cfg.get("listen_host", "127.0.0.1"))
         self.nord_user = str(self.cfg.get("nord_username", "")).strip()
         self.nord_pass = str(self.cfg.get("nord_password", "")).strip()
-        self.nord_country = str(self.cfg.get("nord_default_country", "")).strip()
+        self.nord_country = str(self.cfg.get("nord_default_country", "US") or "US").strip().upper()
+        self.free_country = str(self.cfg.get("free_default_country", "US") or "US").strip().upper()
         self.rotate_interval = max(5, int(self.cfg.get("rotate_interval_seconds", 12)))
         self.allow_direct_fallback = bool(self.cfg.get("allow_direct_fallback", True))
 
@@ -346,7 +361,7 @@ class VPNToProxyManager:
         if self.custom_upstreams:
             self.pool = list(self.custom_upstreams)
             return
-        nodes = fetch_free_http_proxies(limit=60)
+        nodes = fetch_free_http_proxies(limit=60, country_code=self.free_country)
         if nodes:
             self.pool = nodes
 
@@ -359,11 +374,15 @@ class VPNToProxyManager:
             return node
 
     def _rotate_port(self, port: int) -> None:
+        if not self.pool or (self._pool_idx >= len(self.pool)):
+            self._pool_idx = 0
+            self._refresh_pool()
         node = self._next_upstream()
         for c in self._cores:
             if c.listen_port == port:
                 if node:
                     c.update_upstream(node["host"], node["port"], node.get("user", ""), node.get("pass", ""))
+                    logger.info("Da doi IP moi cho cong %d -> %s", port, node.get("ip") or node["host"])
                 else:
                     c.update_upstream(None, None)
                 break

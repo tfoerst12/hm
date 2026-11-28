@@ -45,9 +45,10 @@ RUNNER_OUTPUT_DIR = os.path.join(BASE_DIR, "output")
 SERVICE_CONFIG_FILE = os.path.join(CONFIG_DIR, "worker_service.json")
 VPN_CONFIG_FILE = os.path.join(CONFIG_DIR, "vpn_config.json")
 
-FIXED_PROCESS_COUNT = 5
+FIXED_PROCESS_COUNT = 1
 FIXED_THREADS_PER_PROCESS = 5
 FIXED_REPORTED_THREADS = 5
+STALL_TIMEOUT_SECONDS = 120.0
 
 NON_OK_FILES = {
     "wrong_pass": "wrong_pass.txt",
@@ -57,7 +58,6 @@ NON_OK_FILES = {
     "too_many_requests": "too_many_requests.txt",
     "not_access_token": "not_access_token.txt",
     "error": "error.txt",
-    "stop": "stop.txt",
 }
 
 _SERVICE_INSTANCE: Optional["WorkerCheckService"] = None
@@ -96,6 +96,7 @@ class WorkerCheckService:
     def __init__(self):
         self.outbox = WorkerCheckOutbox(DATA_DIR)
         self.stop_event = threading.Event()
+        self._task_stop_event = threading.Event()
         self._lock = threading.RLock()
         self._start_time = time.time()
 
@@ -266,6 +267,7 @@ class WorkerCheckService:
                     log=self._on_runner_log,
                     threads_per_process=threads_per_proc,
                 )
+                self._task_stop_event.clear()
                 self._state = "running"
                 self._worker_thread = threading.Thread(target=self._run_loop, daemon=True)
                 self._worker_thread.start()
@@ -307,6 +309,20 @@ class WorkerCheckService:
         """Doc ngay ket qua tu runner_output va ghi xuong outbox ben vung."""
         newly_confirmed: Set[str] = set()
 
+        # Doc ok.txt truoc de uu tien lay dong day du Country + Payment + Orders
+        ok_path = os.path.join(RUNNER_OUTPUT_DIR, "ok.txt")
+        ok_lines_by_email: Dict[str, str] = {}
+        if os.path.exists(ok_path):
+            try:
+                with open(ok_path, "r", encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        s = line.strip()
+                        em = extract_email(s)
+                        if em and len(s) > len(ok_lines_by_email.get(em, "")):
+                            ok_lines_by_email[em] = s
+            except Exception as exc:
+                logger.debug("Loi doc ok.txt: %s", exc)
+
         # 1. Thu hoach tokens.jsonl (uu tien cao nhat vi chua token de doc mail)
         tokens_path = os.path.join(RUNNER_OUTPUT_DIR, "tokens.jsonl")
         token_emails: Set[str] = set()
@@ -327,27 +343,21 @@ class WorkerCheckService:
                             continue
                         token_emails.add(em)
                         if em not in self._harvested_emails:
+                            if em in ok_lines_by_email and len(ok_lines_by_email[em]) > len(str(obj.get("account", ""))):
+                                obj["account"] = ok_lines_by_email[em]
                             ok_items.append(obj)
                             self._harvested_emails.add(em)
                             newly_confirmed.add(em)
             except Exception as exc:
                 logger.debug("Loi doc tokens.jsonl: %s", exc)
 
-        # 2. Thu hoach ok.txt (neu co dong OK chua co trong tokens.jsonl)
-        ok_path = os.path.join(RUNNER_OUTPUT_DIR, "ok.txt")
-        if os.path.exists(ok_path):
-            try:
-                with open(ok_path, "r", encoding="utf-8", errors="replace") as f:
-                    for line in f:
-                        s = line.strip()
-                        em = extract_email(s)
-                        if not em or em in self._harvested_emails or em in token_emails:
-                            continue
-                        ok_items.append({"account": s, "email": em})
-                        self._harvested_emails.add(em)
-                        newly_confirmed.add(em)
-            except Exception as exc:
-                logger.debug("Loi doc ok.txt: %s", exc)
+        # 2. Thu hoach cac dong ok.txt chua co trong tokens.jsonl
+        for em, s in ok_lines_by_email.items():
+            if em in self._harvested_emails or em in token_emails:
+                continue
+            ok_items.append({"account": s, "email": em})
+            self._harvested_emails.add(em)
+            newly_confirmed.add(em)
 
         added_ok = 0
         if ok_items:
@@ -391,17 +401,44 @@ class WorkerCheckService:
         try:
             if self._runner is not None:
                 self._runner.start()
-                while self._runner.is_running() and not self.stop_event.is_set():
+                last_progress_ts = time.time()
+                last_pending = self.outbox.counts().get("pending_accounts", 0)
+                empty_pending_since = 0.0
+
+                while self._runner.is_running() and not self.stop_event.is_set() and not self._task_stop_event.is_set():
                     self._harvest_runner_outputs()
                     self._runner._sync_process_records()
                     if all(not p.is_alive() for p in self._runner._processes):
                         break
+
+                    cur_pending = self.outbox.counts().get("pending_accounts", 0)
+                    now = time.time()
+                    if cur_pending != last_pending:
+                        last_pending = cur_pending
+                        last_progress_ts = now
+                    if cur_pending == 0:
+                        if empty_pending_since == 0.0:
+                            empty_pending_since = now
+                        elif (now - empty_pending_since) >= 10.0:
+                            logger.warning("Pending da het nhung runner chua thoat, tu dong dung runner.")
+                            self._runner.request_stop()
+                            break
+                    else:
+                        empty_pending_since = 0.0
+                        if (now - last_progress_ts) >= STALL_TIMEOUT_SECONDS:
+                            logger.warning("Runner bi treo qua %.0fs khong co tien trien, tu dong dung de thu hoi.", STALL_TIMEOUT_SECONDS)
+                            self._runner.request_stop()
+                            break
+
                     time.sleep(0.3)
                 self._runner.wait()
 
             self._harvest_runner_outputs()
             with self._lock:
-                self._state = "completed"
+                if self._task_stop_event.is_set():
+                    self._state = "stopped"
+                else:
+                    self._state = "completed"
         except Exception as exc:
             logger.exception("Loi trong qua trinh check Hotmail: %s", exc)
             with self._lock:
@@ -417,18 +454,25 @@ class WorkerCheckService:
             self._runner = None
             gc.collect()
             # Kiem tra neu trong luc chay co them tai khoan moi duoc day vao pending
-            if not self.stop_event.is_set() and self.outbox.load_pending_accounts():
+            if not self.stop_event.is_set() and not self._task_stop_event.is_set() and self.outbox.load_pending_accounts():
                 logger.info("Con tai khoan moi trong pending_accounts, tu dong chay tiep...")
                 self._resume_pending_if_any()
 
-    def stop_task(self) -> None:
-        self.stop_event.set()
+    def stop_task(self, shutdown_server: bool = False) -> None:
+        self._task_stop_event.set()
+        if shutdown_server:
+            self.stop_event.set()
         if self._runner is not None:
             try:
-                self._runner.stop()
+                self._runner.request_stop()
             except Exception:
                 pass
         self._harvest_runner_outputs()
+        if not shutdown_server:
+            # Xoa pending cuc bo khi nhan lenh /stop de docker_manager thu hoi va chia sang node khac
+            remaining = self.outbox.load_pending_accounts()
+            if remaining:
+                self.outbox.remove_pending_emails({extract_email(a) or "" for a in remaining})
         if self._rotator is not None:
             try:
                 self._rotator.stop()
@@ -516,7 +560,7 @@ def main() -> None:
     def _shutdown(signum, frame):
         logger.info("Nhan tin hieu shutdown (%s), dang thu hoach du lieu cuoi...", signum)
         if _SERVICE_INSTANCE:
-            _SERVICE_INSTANCE.stop_task()
+            _SERVICE_INSTANCE.stop_task(shutdown_server=True)
         threading.Thread(target=httpd.shutdown, daemon=True).start()
 
     try:
@@ -530,7 +574,7 @@ def main() -> None:
         httpd.serve_forever()
     finally:
         if _SERVICE_INSTANCE:
-            _SERVICE_INSTANCE.stop_task()
+            _SERVICE_INSTANCE.stop_task(shutdown_server=True)
         httpd.server_close()
 
 

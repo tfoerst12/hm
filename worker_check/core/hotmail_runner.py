@@ -152,6 +152,9 @@ class HotmailRunner:
             self._stop_event.set()
         self.log(format_log("WARN", "Stop requested"))
 
+    def stop(self):
+        self.request_stop()
+
     def wait(self):
         if not self._running:
             return
@@ -400,6 +403,11 @@ class HotmailRunner:
             time.sleep(0.05)
 
         for proc in self._processes:
+            if proc.is_alive():
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
             try:
                 proc.join(timeout=0.1)
             except Exception:
