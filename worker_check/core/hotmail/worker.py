@@ -238,7 +238,7 @@ def _rotate_local_proxy_ip(proxy_url: str | None) -> None:
         if parsed.hostname in ("127.0.0.1", "localhost") and parsed.port:
             requests.post(
                 f"http://{parsed.hostname}:{parsed.port}/__rotate_ip",
-                timeout=0.5,
+                timeout=4.0,
                 proxies={"http": None, "https": None},
             )
     except Exception:

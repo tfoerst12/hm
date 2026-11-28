@@ -153,21 +153,18 @@ class DockerManagerHandler(BaseHTTPRequestHandler):
 
         if path == "/submit_accounts":
             accounts = body.get("accounts", [])
-            n_user = body.get("nord_username")
-            n_pass = body.get("nord_password")
-            if n_user is not None or n_pass is not None:
-                _save_nord_config(
-                    n_user if n_user is not None else orch.nord_username,
-                    n_pass if n_pass is not None else orch.nord_password,
-                )
+            n_user = str(body.get("nord_username", "") or "").strip()
+            n_pass = str(body.get("nord_password", "") or "").strip()
+            if n_user and n_pass:
+                _save_nord_config(n_user, n_pass)
             added = orch.submit_from_client(
                 accounts=accounts,
                 proxies=body.get("proxies"),
                 use_proxy=body.get("use_proxy"),
                 thread_count=body.get("thread_count"),
                 batch_size=body.get("batch_size"),
-                nord_username=n_user,
-                nord_password=n_pass,
+                nord_username=n_user or None,
+                nord_password=n_pass or None,
             )
             self._send_json(HTTPStatus.OK, {"success": True, "queued": added, "stats": orch.ledger.get_stats()})
         elif path == "/config/nord":
@@ -175,6 +172,7 @@ class DockerManagerHandler(BaseHTTPRequestHandler):
             n_pass = str(body.get("nord_password", "")).strip()
             _save_nord_config(n_user, n_pass)
             orch.set_nord_credentials(n_user, n_pass)
+            orch.reset_error_workers()
             self._send_json(HTTPStatus.OK, {"success": True})
         elif path == "/push_results":
             # Nhan ket qua realtime tu worker_check / worker_service va ghi ngay xuong file

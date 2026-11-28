@@ -30,12 +30,22 @@ PAGE_SIZE = 25
 MAX_PAGES_PER_FOLDER = int(os.getenv("MAX_PAGES_PER_FOLDER", "20"))  # Toi da 1000 thu moi folder de check triet de
 REQUEST_TIMEOUT = float(os.getenv("REQUEST_TIMEOUT", "15.0"))
 
-# Cac folder can quet tren hop thu Microsoft de dam bao khong bo sot bat ky thu nao
+# Danh sach folder mac dinh tu nhanh non_key dung khi API khong liet ke duoc mailFolders
+MAIL_FOLDERS = [
+    ("inbox", "Inbox"),
+    ("junkemail", "Junk Email"),
+    ("drafts", "Drafts"),
+    ("sentitems", "Sent Items"),
+    ("deleteditems", "Deleted Items"),
+    ("archive", "Archive"),
+]
 SCAN_FOLDERS = [
-    "messages",                             # Toan bo hop thu chinh / Inbox
-    "mailFolders/junkemail/messages",       # Thu rac / Junk Email (noi thu dang ky de bi loc nham)
-    "mailFolders/deleteditems/messages",    # Thu da xoa / Deleted Items
-    "mailFolders/archive/messages",         # Thu luu tru / Archive
+    "messages",
+    "mailFolders/junkemail/messages",
+    "mailFolders/drafts/messages",
+    "mailFolders/sentitems/messages",
+    "mailFolders/deleteditems/messages",
+    "mailFolders/archive/messages",
 ]
 
 # Danh sach 26 dich vu can kiem tra va phan loai chi tiet, day du domain & tu khoa

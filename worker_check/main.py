@@ -46,8 +46,8 @@ SERVICE_CONFIG_FILE = os.path.join(CONFIG_DIR, "worker_service.json")
 VPN_CONFIG_FILE = os.path.join(CONFIG_DIR, "vpn_config.json")
 
 FIXED_PROCESS_COUNT = 1
-FIXED_THREADS_PER_PROCESS = 5
-FIXED_REPORTED_THREADS = 5
+FIXED_THREADS_PER_PROCESS = 3
+FIXED_REPORTED_THREADS = 3
 STALL_TIMEOUT_SECONDS = 120.0
 
 NON_OK_FILES = {
@@ -141,7 +141,7 @@ class WorkerCheckService:
                 accounts=pending,
                 proxies=cfg.get("proxies", []),
                 use_proxy=bool(cfg.get("use_proxy", True)),
-                thread_count=int(cfg.get("thread_count", 5)),
+                thread_count=int(cfg.get("thread_count", 3)),
                 timeout_seconds=int(cfg.get("timeout_seconds", 15)),
                 worker_service_urls=cfg.get("worker_service_urls") or self.worker_service_urls,
                 docker_manager_urls=cfg.get("docker_manager_urls") or self.docker_manager_urls,
@@ -177,7 +177,7 @@ class WorkerCheckService:
         accounts: List[str],
         proxies: Optional[List[str]] = None,
         use_proxy: bool = True,
-        thread_count: int = 5,
+        thread_count: int = 3,
         timeout_seconds: int = 15,
         worker_service_urls: Optional[List[str]] = None,
         docker_manager_url: Optional[str] = None,
@@ -191,6 +191,12 @@ class WorkerCheckService:
 
         clean_nord_user = str(nord_username or "").strip()
         clean_nord_pass = str(nord_password or "").strip()
+        if not clean_nord_user or not clean_nord_pass:
+            saved_cfg = self.outbox.load_run_config()
+            if not clean_nord_user:
+                clean_nord_user = str(saved_cfg.get("nord_username", "") or "").strip()
+            if not clean_nord_pass:
+                clean_nord_pass = str(saved_cfg.get("nord_password", "") or "").strip()
         if worker_service_urls:
             self.worker_service_urls = [
                 str(u).strip().rstrip("/") for u in worker_service_urls if str(u).strip()
@@ -286,6 +292,11 @@ class WorkerCheckService:
                 logger.exception("Loi khoi chay start_task: %s", exc)
                 self._state = "error"
                 self._last_error = str(exc)
+                # Thu hoi ngay batch vua nhan neu khoi tao that bai de tranh kẹt pending cuc bo
+                try:
+                    self.outbox.remove_pending_emails({extract_email(a) or "" for a in clean_accounts})
+                except Exception:
+                    pass
                 if self._rotator is not None:
                     try:
                         self._rotator.stop()
@@ -491,6 +502,7 @@ class WorkerCheckService:
                 pass
             self._rotator = None
         with self._lock:
+            self._last_error = ""
             self._state = "stopped"
 
 
@@ -538,7 +550,7 @@ class WorkerCheckHandler(BaseHTTPRequestHandler):
                     accounts=body.get("accounts", []),
                     proxies=body.get("proxies", []),
                     use_proxy=bool(body.get("use_proxy", True)),
-                    thread_count=int(body.get("thread_count", 5)),
+                    thread_count=int(body.get("thread_count", 3)),
                     timeout_seconds=int(body.get("timeout_seconds", 15)),
                     worker_service_urls=body.get("worker_service_urls"),
                     docker_manager_url=body.get("docker_manager_url"),

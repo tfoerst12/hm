@@ -1,35 +1,39 @@
 """
-Module VPNToProxy tich hop cho worker_check (chi su dung NordVPN US):
-- Su dung cau hinh chuan cua VPNToProxy (vpn_config.json) hoac thong tin NordVPN tu Manager.
-- Tao dung 5 cong proxy local (8001..8005) tuong ung voi 5 luong check.
-- Chi lay node NordVPN US va xoay vong doi IP lien tuc moi 12 giay hoac ngay khi gap loi / HelpUs.
+Bo quan ly VPNToProxy cho worker_check:
+- Nap cau hinh chuan tu vpn_config.json (tuong thich VPNToProxy/config.json).
+- Tao dung N cong proxy local (mac dinh 5 cong: 8001..8005) chay ProxyCore + ProxyHealthMonitor.
+- Chi lay node NordVPN US (hoac quoc gia trong config) va tu dong xoay IP dinh ky / khi gap loi.
 """
 
 from __future__ import annotations
+
 import asyncio
-import base64
 import json
 import logging
 import os
-import ssl
 import threading
-import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
+import time
+from typing import Any, Dict, List, Optional
+
+from vpn_core import ProxyCore
+from vpn_nord import NordService, ProxyHealthMonitor, check_proxy_alive
 
 logger = logging.getLogger("VPNToProxy")
 
-NORD_API_BASE = "https://api.nordvpn.com/v1"
-
 
 def load_vpn_config(config_path: str) -> Dict[str, Any]:
-    default_cfg = {
+    """Doc cau hinh VPNToProxy tu file JSON ket hop bien moi truong."""
+    cfg: Dict[str, Any] = {
         "provider": "nord",
         "listen_host": "127.0.0.1",
         "nord_username": "",
         "nord_password": "",
         "nord_base_port": 8001,
-        "nord_proxy_count": 5,
+        "nord_proxy_count": 3,
         "nord_default_country": "US",
+        "auth_enabled": False,
+        "auth_username": "",
+        "auth_password": "",
         "rotate_interval_seconds": 12,
         "allow_direct_fallback": False,
     }
@@ -38,440 +42,330 @@ def load_vpn_config(config_path: str) -> Dict[str, Any]:
             with open(config_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 if isinstance(data, dict):
-                    default_cfg.update(data)
+                    cfg.update(data)
         except Exception as exc:
             logger.warning("Loi doc %s: %s", config_path, exc)
+
     if os.environ.get("NORD_USERNAME"):
-        default_cfg["nord_username"] = os.environ["NORD_USERNAME"].strip()
+        cfg["nord_username"] = os.environ["NORD_USERNAME"].strip()
     if os.environ.get("NORD_PASSWORD"):
-        default_cfg["nord_password"] = os.environ["NORD_PASSWORD"].strip()
-    return default_cfg
-
-
-def fetch_nord_servers(count: int = 30, country_code: str = "US") -> List[Dict[str, Any]]:
-    """Lay danh sach server NordVPN SSL Proxy theo quoc gia (mac dinh US)."""
-    target_cc = (country_code or "US").strip().upper()
-    url = f"{NORD_API_BASE}/servers/recommendations?limit={max(count * 2, 30)}"
-    if target_cc:
-        try:
-            req_c = urllib.request.Request(f"{NORD_API_BASE}/servers/countries", headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req_c, timeout=8) as r:
-                for c in json.loads(r.read().decode("utf-8")):
-                    if c.get("code", "").upper() == target_cc:
-                        url += f"&filters[country_id]={c['id']}"
-                        break
-        except Exception:
-            pass
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            raw_servers = json.loads(resp.read().decode("utf-8"))
-    except Exception as exc:
-        logger.warning("Loi ket noi NordVPN API: %s", exc)
-        return []
-
-    out: List[Dict[str, Any]] = []
-    seen_ips = set()
-    for s in raw_servers:
-        ip = s.get("station", "")
-        if not ip or ip in seen_ips:
-            continue
-        hostname = s.get("hostname", "")
-        proxy_host = ""
-        for tech in s.get("technologies", []):
-            if tech.get("identifier") in ("proxy_ssl", "proxy_ssl_cybersec", "proxy"):
-                for m in tech.get("metadata", []):
-                    if m.get("name") == "proxy_hostname":
-                        proxy_host = m.get("value", "")
-                        break
-                if proxy_host:
-                    break
-        if not proxy_host and "." in hostname:
-            left, right = hostname.split(".", 1)
-            proxy_host = f"{left}.proxy.{right}"
-        if proxy_host:
-            seen_ips.add(ip)
-            out.append({"host": proxy_host, "port": 89, "ip": ip, "country": target_cc})
-            if len(out) >= count:
-                break
-    return out
-
-
-class ProxyCore:
-    """Bo chuyen tiep HTTP CONNECT / HTTP qua NordVPN SSL upstream."""
-
-    def __init__(
-        self,
-        listen_host: str,
-        listen_port: int,
-        allow_direct_fallback: bool = False,
-        on_failure=None,
-    ):
-        self.listen_host = listen_host
-        self.listen_port = listen_port
-        self.allow_direct_fallback = allow_direct_fallback
-        self.on_failure = on_failure
-        self.upstream_host: Optional[str] = None
-        self.upstream_port: Optional[int] = None
-        self.up_user: str = ""
-        self.up_pass: str = ""
-        self.server: Optional[asyncio.Server] = None
-        self._running = False
-
-    def update_upstream(self, host: Optional[str], port: Optional[int], user: str = "", password: str = "") -> None:
-        self.upstream_host = host
-        self.upstream_port = port
-        self.up_user = user
-        self.up_pass = password
-
-    async def start(self) -> None:
-        self._running = True
-        self.server = await asyncio.start_server(
-            self._handle_client, self.listen_host, self.listen_port, reuse_address=True
-        )
-
-    async def stop(self) -> None:
-        self._running = False
-        if self.server:
-            self.server.close()
-            try:
-                await self.server.wait_closed()
-            except Exception:
-                pass
-
-    async def _connect_upstream(self, dest_host: str, dest_port: int) -> Tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-        if not (self.upstream_host and self.upstream_port):
-            if self.allow_direct_fallback:
-                return await asyncio.wait_for(asyncio.open_connection(dest_host, dest_port), timeout=8.0)
-            raise ConnectionError("Khong co node NordVPN upstream")
-
-        ssl_ctx = ssl.create_default_context()
-        r, w = await asyncio.wait_for(
-            asyncio.open_connection(
-                self.upstream_host,
-                self.upstream_port,
-                ssl=ssl_ctx,
-                server_hostname=self.upstream_host,
-            ),
-            timeout=8.0,
-        )
-        auth_h = ""
-        if self.up_user and self.up_pass:
-            b64 = base64.b64encode(f"{self.up_user}:{self.up_pass}".encode()).decode()
-            auth_h = f"Proxy-Authorization: Basic {b64}\r\n"
-        req = (
-            f"CONNECT {dest_host}:{dest_port} HTTP/1.1\r\n"
-            f"Host: {dest_host}:{dest_port}\r\n{auth_h}"
-            f"User-Agent: Mozilla/5.0\r\nProxy-Connection: Keep-Alive\r\n\r\n"
-        )
-        w.write(req.encode())
-        await w.drain()
-        resp_line = await asyncio.wait_for(r.readline(), timeout=8.0)
-        if b"200" not in resp_line:
-            w.close()
-            raise ConnectionError(f"NordVPN upstream rejected: {resp_line.decode(errors='ignore').strip()}")
-        while True:
-            line = await r.readline()
-            if not line or line in (b"\r\n", b"\n"):
-                break
-        return r, w
-
-    async def _handle_client(self, cr: asyncio.StreamReader, cw: asyncio.StreamWriter) -> None:
-        ur = uw = None
-        established = False
-        try:
-            first = await asyncio.wait_for(cr.readline(), timeout=10.0)
-            parts = first.decode("utf-8", errors="ignore").strip().split()
-            if len(parts) < 2:
-                return
-            method, target = parts[0].upper(), parts[1]
-            while True:
-                ln = await cr.readline()
-                if not ln or ln in (b"\r\n", b"\n"):
-                    break
-
-            if target == "/__rotate_ip":
-                if self.on_failure:
-                    self.on_failure(self.listen_port)
-                cw.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-                await cw.drain()
-                return
-
-            if method == "CONNECT":
-                dh, dp_s = target.split(":", 1) if ":" in target else (target, "443")
-                dp = int(dp_s)
-            else:
-                dh, dp = target.split(":", 1)[0], 80
-
-            last_err: Optional[Exception] = None
-            for attempt in range(3):
-                try:
-                    ur, uw = await self._connect_upstream(dh, dp)
-                    last_err = None
-                    break
-                except Exception as exc:
-                    last_err = exc
-                    logger.warning("[Proxy :%d] Loi upstream %s:%s (%s)", self.listen_port, self.upstream_host, self.upstream_port, exc)
-                    if "407" in str(exc):
-                        break
-                    if self.on_failure and attempt < 2:
-                        self.on_failure(self.listen_port)
-                    else:
-                        break
-
-            if last_err is not None:
-                if self.allow_direct_fallback:
-                    ur, uw = await asyncio.wait_for(asyncio.open_connection(dh, dp), timeout=8.0)
-                else:
-                    raise last_err
-
-            if method == "CONNECT":
-                cw.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                await cw.drain()
-                established = True
-
-            t1 = asyncio.create_task(self._pipe(cr, uw))
-            t2 = asyncio.create_task(self._pipe(ur, cw))
-            _, pending = await asyncio.wait([t1, t2], return_when=asyncio.FIRST_COMPLETED)
-            for p in pending:
-                p.cancel()
-        except Exception as exc:
-            if not established:
-                try:
-                    msg = f"Proxy Error: {exc}"
-                    cw.write(f"HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{msg}".encode("utf-8", errors="ignore"))
-                    await cw.drain()
-                except Exception:
-                    pass
-        finally:
-            for w in (cw, uw):
-                if w:
-                    try:
-                        w.close()
-                    except Exception:
-                        pass
-
-    async def _pipe(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        try:
-            while self._running:
-                data = await reader.read(65536)
-                if not data:
-                    break
-                writer.write(data)
-                await writer.drain()
-        except Exception:
-            pass
+        cfg["nord_password"] = os.environ["NORD_PASSWORD"].strip()
+    if os.environ.get("NORD_COUNTRY"):
+        cfg["nord_default_country"] = os.environ["NORD_COUNTRY"].strip().upper()
+    return cfg
 
 
 class VPNToProxyManager:
-    """
-    Quan ly dung 5 cong proxy NordVPN US (8001..8005) theo cau hinh tu Manager/vpn_config.json.
-    Tu dong xoay IP NordVPN lien tuc moi N giay va khi gap loi / HelpUs.
-    """
+    """Quan ly vong doi 5 cong proxy NordVPN voi ProxyCore + ProxyHealthMonitor."""
 
     def __init__(
         self,
         config_path: str,
-        proxy_count: int = 5,
+        proxy_count: Optional[int] = None,
         nord_username: str = "",
         nord_password: str = "",
-        upstream_proxies: Optional[List[str]] = None,
-    ):
+    ) -> None:
+        self.config_path = config_path
         self.cfg = load_vpn_config(config_path)
-        self.base_port = int(self.cfg.get("nord_base_port", 8001))
-        self.proxy_count = max(1, int(proxy_count or self.cfg.get("nord_proxy_count", 5)))
-        self.listen_host = str(self.cfg.get("listen_host", "127.0.0.1"))
-        self.nord_user = str(nord_username or self.cfg.get("nord_username", "")).strip()
-        self.nord_pass = str(nord_password or self.cfg.get("nord_password", "")).strip()
-        self.nord_country = str(self.cfg.get("nord_default_country", "US") or "US").strip().upper()
-        self.rotate_interval = max(5, int(self.cfg.get("rotate_interval_seconds", 12)))
+        if nord_username.strip():
+            self.cfg["nord_username"] = nord_username.strip()
+        if nord_password.strip():
+            self.cfg["nord_password"] = nord_password.strip()
+
+        self.listen_host = str(self.cfg.get("listen_host", "127.0.0.1") or "127.0.0.1")
+        self.base_port = int(self.cfg.get("nord_base_port", 8001) or 8001)
+        self.proxy_count = int(proxy_count or self.cfg.get("nord_proxy_count", 3) or 3)
+        self.country = str(self.cfg.get("nord_default_country", "US") or "US").strip().upper()
+        self.rotate_interval = max(0, int(self.cfg.get("rotate_interval_seconds", 12) or 12))
         self.allow_direct_fallback = bool(self.cfg.get("allow_direct_fallback", False))
 
-        self.pool: List[Dict[str, Any]] = []
-        self._pool_idx = 0
-        self._lock = threading.Lock()
-        self._cores: List[ProxyCore] = []
+        auth_enabled = bool(self.cfg.get("auth_enabled", False))
+        self.auth_user = str(self.cfg.get("auth_username", "") or "").strip() if auth_enabled else ""
+        self.auth_pass = str(self.cfg.get("auth_password", "") or "").strip() if auth_enabled else ""
+
+        self.nord_service = NordService()
+        self.proxies: Dict[int, ProxyCore] = {}
+        self.proxy_meta: Dict[int, Dict[str, Any]] = {}
+        self.health_monitor = ProxyHealthMonitor(
+            proxies=self.proxies,
+            proxy_meta=self.proxy_meta,
+            recover_callback=self._recover_port,
+            interval=20.0,
+        )
+
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
-        self._stop_event = threading.Event()
-        self.last_error: str = ""
+        self._ready_event = threading.Event()
+        self._stop_flag = threading.Event()
+        self._node_pool: List[Dict[str, Any]] = []
+        self._pool_index = 0
+        self._pool_lock: Optional[asyncio.Lock] = None
+        self._port_locks: Dict[int, asyncio.Lock] = {}
+        self._failed_ips: Dict[str, float] = {}
+        self.last_error = ""
 
-        self.proxies: List[str] = [
-            f"http://127.0.0.1:{self.base_port + i}" for i in range(self.proxy_count)
+    def get_proxy_lines(self) -> List[str]:
+        """Tra ve danh sach URL proxy local theo thu tu cong."""
+        creds = f"{self.auth_user}:{self.auth_pass}@" if self.auth_user else ""
+        return [
+            f"http://{creds}{self.listen_host}:{port}"
+            for port in sorted(self.proxies.keys())
         ]
 
-    def _preflight_verify_nord(self) -> bool:
-        """Kiem tra nhanh ket noi + xac thuc NordVPN truoc khi mo 5 cong proxy."""
-        if not self.pool:
-            return False
-        b64 = base64.b64encode(f"{self.nord_user}:{self.nord_pass}".encode()).decode()
-
-        async def _probe_one(node: Dict[str, Any]) -> Tuple[bool, str]:
-            ctx = ssl.create_default_context()
-            r, w = await asyncio.wait_for(
-                asyncio.open_connection(node["host"], node["port"], ssl=ctx, server_hostname=node["host"]),
-                timeout=6.0,
-            )
-            try:
-                req = (
-                    "CONNECT login.microsoftonline.com:443 HTTP/1.1\r\n"
-                    f"Host: login.microsoftonline.com:443\r\nProxy-Authorization: Basic {b64}\r\n"
-                    "User-Agent: Mozilla/5.0\r\n\r\n"
-                )
-                w.write(req.encode())
-                await w.drain()
-                line = await asyncio.wait_for(r.readline(), timeout=6.0)
-                text = line.decode("utf-8", errors="ignore").strip()
-                if b"200" in line:
-                    return True, text
-                return False, text
-            finally:
-                w.close()
-
-        for node in list(self.pool[:4]):
-            try:
-                ok, info = asyncio.run(_probe_one(node))
-                if ok:
-                    self.last_error = ""
-                    return True
-                if "407" in info:
-                    self.last_error = "NordVPN tu choi tai khoan (407). Vui long dung Service Credentials trong Nord Account -> Set up NordVPN manually."
-                    logger.error(self.last_error)
-                    return False
-                logger.warning("Node NordVPN %s tra ve %s, thu node khac...", node["host"], info)
-            except Exception as exc:
-                logger.warning("Node NordVPN %s loi ket noi (%s), thu node khac...", node["host"], exc)
-        self.last_error = "Khong ket noi duoc toi cac node NordVPN US."
+    def _is_ip_blacklisted(self, station_ip: str) -> bool:
+        ts = self._failed_ips.get(station_ip, 0.0)
+        if ts and (time.time() - ts) < 300.0:
+            return True
+        self._failed_ips.pop(station_ip, None)
         return False
 
-    def _refresh_pool(self) -> None:
-        if not (self.nord_user and self.nord_pass):
-            self.pool = []
-            return
-        nodes = fetch_nord_servers(count=max(30, self.proxy_count * 5), country_code=self.nord_country)
-        for n in nodes:
-            n["user"] = self.nord_user
-            n["pass"] = self.nord_pass
-        self.pool = nodes
+    def _fetch_fresh_pool_sync(self) -> List[Dict[str, Any]]:
+        need = max(self.proxy_count * 6, 30)
+        servers = self.nord_service.fetch_proxy_servers(count=need, country_code=self.country)
+        if not servers:
+            return []
+        active_ips = {
+            m.get("station", "")
+            for m in self.proxy_meta.values()
+            if m.get("station")
+        }
+        filtered = [
+            s for s in servers
+            if s.get("station_ip")
+            and not self._is_ip_blacklisted(s["station_ip"])
+            and s["station_ip"] not in active_ips
+        ]
+        return filtered or [s for s in servers if not self._is_ip_blacklisted(s.get("station_ip", ""))] or servers
 
-    def _next_upstream(self) -> Optional[Dict[str, Any]]:
-        with self._lock:
-            if not self.pool:
+    async def _next_node(self) -> Optional[Dict[str, Any]]:
+        if self._pool_lock is None:
+            self._pool_lock = asyncio.Lock()
+        async with self._pool_lock:
+            while self._pool_index < len(self._node_pool):
+                cand = self._node_pool[self._pool_index]
+                self._pool_index += 1
+                if not self._is_ip_blacklisted(cand.get("station_ip", "")):
+                    return cand
+
+            fresh = await asyncio.to_thread(self._fetch_fresh_pool_sync)
+            if not fresh:
                 return None
-            node = self.pool[self._pool_idx % len(self.pool)]
-            self._pool_idx += 1
-            return node
+            self._node_pool = fresh
+            self._pool_index = 1
+            return self._node_pool[0]
 
-    def _rotate_port(self, port: int) -> None:
-        if not self.pool or (self._pool_idx >= len(self.pool)):
-            self._pool_idx = 0
-            self._refresh_pool()
-        node = self._next_upstream()
-        for c in self._cores:
-            if c.listen_port == port:
-                if node:
-                    c.update_upstream(node["host"], node["port"], node.get("user", ""), node.get("pass", ""))
-                    logger.info("Doi IP NordVPN cong %d -> %s", port, node.get("ip") or node["host"])
-                else:
-                    c.update_upstream(None, None)
-                break
+    def _apply_node_to_port(self, port: int, node: Dict[str, Any]) -> None:
+        core = self.proxies.get(port)
+        if not core:
+            return
+        nord_user = str(self.cfg.get("nord_username", "") or "").strip()
+        nord_pass = str(self.cfg.get("nord_password", "") or "").strip()
+        core.update_upstream(
+            host=node["proxy_hostname"],
+            port=int(node.get("proxy_port", 89) or 89),
+            user=nord_user,
+            password=nord_pass,
+            use_tls=True,
+        )
+        self.proxy_meta[port] = {
+            "provider": "NordVPN",
+            "host": node["proxy_hostname"],
+            "station": node.get("station_ip", ""),
+            "country": node.get("country", self.country),
+            "city": node.get("city", ""),
+            "name": node.get("name", ""),
+            "auth_user": self.auth_user,
+            "status": "ONLINE",
+        }
 
-    def rotate_all(self) -> None:
-        if not self.pool or (self._pool_idx >= len(self.pool)):
-            self._pool_idx = 0
-            self._refresh_pool()
-        assigned_ips = []
-        for c in self._cores:
-            node = self._next_upstream()
+    async def _recover_port(self, port: int, err: str = "") -> bool:
+        """Thay node NordVPN moi cho cong bi loi (chong goi chong cheo)."""
+        if "407" in err:
+            self.last_error = "NordVPN tu choi tai khoan (407). Vui long kiem tra Service Credentials."
+            return False
+
+        lock = self._port_locks.setdefault(port, asyncio.Lock())
+        if lock.locked():
+            async with lock:
+                meta = self.proxy_meta.get(port, {})
+                return bool(meta.get("host"))
+
+        async with lock:
+            old_station = self.proxy_meta.get(port, {}).get("station", "")
+            if old_station:
+                self._failed_ips[old_station] = time.time()
+
+            for _ in range(3):
+                node = await self._next_node()
+                if not node:
+                    return False
+                self._apply_node_to_port(port, node)
+                ok, _, msg = await check_proxy_alive(
+                    host=self.listen_host,
+                    port=port,
+                    auth_user=self.auth_user,
+                    auth_pass=self.auth_pass,
+                    timeout=6.0,
+                )
+                if ok:
+                    logger.info("Port %d da doi sang node %s (%s)", port, node["proxy_hostname"], node.get("station_ip", ""))
+                    return True
+                if "407" in msg:
+                    self.last_error = msg
+                    return False
+                self._failed_ips[node.get("station_ip", "")] = time.time()
+            return False
+
+    async def _on_rotate_request(self, port: int) -> Optional[str]:
+        ok = await self._recover_port(port, "HelpUs manual rotate")
+        if ok:
+            return self.proxy_meta.get(port, {}).get("station")
+        return None
+
+    async def _rotate_all_once(self) -> int:
+        fresh = await asyncio.to_thread(self._fetch_fresh_pool_sync)
+        if not fresh:
+            return 0
+        self._node_pool = fresh
+        self._pool_index = 0
+        rotated = 0
+        for port in sorted(self.proxies.keys()):
+            node = await self._next_node()
             if node:
-                c.update_upstream(node["host"], node["port"], node.get("user", ""), node.get("pass", ""))
-                assigned_ips.append(node.get("ip") or node["host"])
-            else:
-                c.update_upstream(None, None)
-        if assigned_ips:
+                self._apply_node_to_port(port, node)
+                rotated += 1
+        return rotated
+
+    async def _bootstrap_and_run(self) -> None:
+        try:
+            nord_user = str(self.cfg.get("nord_username", "") or "").strip()
+            nord_pass = str(self.cfg.get("nord_password", "") or "").strip()
+            if not nord_user or not nord_pass:
+                self.last_error = "Chua cau hinh nord_username / nord_password"
+                return
+
+            pool = await asyncio.to_thread(self._fetch_fresh_pool_sync)
+            if not pool:
+                self.last_error = f"Khong lay duoc danh sach server NordVPN ({self.country})"
+                return
+
+            self._node_pool = pool
+            self._pool_index = 0
+
+            for idx in range(self.proxy_count):
+                port = self.base_port + idx
+                core = ProxyCore(
+                    listen_host=self.listen_host,
+                    listen_port=port,
+                    auth_user=self.auth_user,
+                    auth_pass=self.auth_pass,
+                    allow_direct_fallback=self.allow_direct_fallback,
+                    on_upstream_failure=self._recover_port,
+                    on_rotate_request=self._on_rotate_request,
+                )
+                await core.start()
+                self.proxies[port] = core
+                self._port_locks[port] = asyncio.Lock()
+                node = await self._next_node()
+                if node:
+                    self._apply_node_to_port(port, node)
+
+            # Kiem tra nhanh cong dau tien (thu toi da 2 node US khac nhau truoc khi ket luan 407)
+            first_port = self.base_port
+            verified_ok = False
+            last_msg = ""
+            for probe_idx in range(2):
+                alive, _, msg = await check_proxy_alive(
+                    host=self.listen_host,
+                    port=first_port,
+                    auth_user=self.auth_user,
+                    auth_pass=self.auth_pass,
+                    timeout=8.0,
+                )
+                if alive:
+                    verified_ok = True
+                    break
+                last_msg = msg
+                node = await self._next_node()
+                if not node:
+                    break
+                self._apply_node_to_port(first_port, node)
+
+            if not verified_ok and "407" in last_msg:
+                host_used = self.proxy_meta.get(first_port, {}).get("host", "")
+                self.last_error = (
+                    f"NordVPN tu choi tai khoan (407) tai {host_used} "
+                    f"(user_len={len(nord_user)}, pass_len={len(nord_pass)}). "
+                    f"Kiem tra Service Credentials trong Settings Manager hoac IP Render bi Nord chan."
+                )
+                return
+            if not verified_ok:
+                await self._recover_port(first_port, last_msg)
+
+            self.health_monitor.start()
             logger.info(
-                "Da xoay IP NordVPN US cho %d proxy (%d..%d): %s",
-                len(self._cores),
+                "VPNToProxy san sang: %d cong (%d..%d) - NordVPN %s",
+                len(self.proxies),
                 self.base_port,
                 self.base_port + self.proxy_count - 1,
-                ", ".join(assigned_ips[:5]),
+                self.country,
             )
+        except Exception as exc:
+            self.last_error = str(exc)
+            logger.exception("Loi khoi tao VPNToProxy: %s", exc)
+        finally:
+            self._ready_event.set()
 
-    def start(self) -> List[str]:
-        if self._thread and self._thread.is_alive():
-            return list(self.proxies)
-        if not (self.nord_user and self.nord_pass):
-            logger.warning("Chua cau hinh nord_username/nord_password, khong khoi dong proxy NordVPN.")
-            return []
-        self._stop_event.clear()
-        self.last_error = ""
-        self._refresh_pool()
-        if not self.pool:
-            self.last_error = "Khong lay duoc danh sach server NordVPN US."
-            logger.warning(self.last_error)
-            return []
-        if not self._preflight_verify_nord():
-            return []
-
-        ready = threading.Event()
-
-        def _run() -> None:
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            self._loop = loop
-
-            async def _init():
-                for i in range(self.proxy_count):
-                    core = ProxyCore(
-                        listen_host=self.listen_host,
-                        listen_port=self.base_port + i,
-                        allow_direct_fallback=self.allow_direct_fallback,
-                        on_failure=self._rotate_port,
-                    )
-                    await core.start()
-                    self._cores.append(core)
-                self.rotate_all()
-
-            loop.run_until_complete(_init())
-            ready.set()
-            try:
-                loop.run_forever()
-            finally:
-                for c in self._cores:
-                    try:
-                        loop.run_until_complete(c.stop())
-                    except Exception:
-                        pass
-                loop.close()
-
-        self._thread = threading.Thread(target=_run, daemon=True, name="VPNToProxyThread")
-        self._thread.start()
-        ready.wait(timeout=10.0)
-
-        threading.Thread(target=self._rotation_loop, daemon=True, name="VPNToProxyRotator").start()
-        logger.info(
-            "Da khoi dong %d cong proxy NordVPN US (%d..%d), chu ky doi IP %ds",
-            self.proxy_count,
-            self.base_port,
-            self.base_port + self.proxy_count - 1,
-            self.rotate_interval,
-        )
-        return list(self.proxies)
-
-    def _rotation_loop(self) -> None:
-        while not self._stop_event.is_set():
-            self._stop_event.wait(self.rotate_interval)
-            if self._stop_event.is_set():
+        while not self._stop_flag.is_set():
+            if self.rotate_interval <= 0:
+                await asyncio.sleep(0.5)
+                continue
+            elapsed = 0.0
+            while elapsed < self.rotate_interval and not self._stop_flag.is_set():
+                await asyncio.sleep(0.5)
+                elapsed += 0.5
+            if self._stop_flag.is_set():
                 break
             try:
-                self.rotate_all()
+                await self._rotate_all_once()
             except Exception as exc:
-                logger.debug("Loi rotation_loop: %s", exc)
+                logger.debug("Loi xoay vong IP dinh ky: %s", exc)
+
+    def _thread_main(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        try:
+            loop.run_until_complete(self._bootstrap_and_run())
+        finally:
+            async def _cleanup() -> None:
+                await self.health_monitor.stop()
+                for core in list(self.proxies.values()):
+                    await core.stop()
+                self.proxies.clear()
+
+            try:
+                loop.run_until_complete(_cleanup())
+            except Exception:
+                pass
+            loop.close()
+            self._loop = None
+
+    def start(self, wait_timeout: float = 20.0) -> List[str]:
+        """Khoi dong 5 cong NordVPN local va tra ve danh sach proxy URL."""
+        self.last_error = ""
+        self._stop_flag.clear()
+        self._ready_event.clear()
+        self._thread = threading.Thread(target=self._thread_main, daemon=True)
+        self._thread.start()
+        self._ready_event.wait(timeout=wait_timeout)
+        if self.last_error:
+            self.stop()
+            return []
+        return self.get_proxy_lines()
 
     def stop(self) -> None:
-        self._stop_event.set()
-        if self._loop and self._loop.is_running():
-            self._loop.call_soon_threadsafe(self._loop.stop)
-        if self._thread:
+        self._stop_flag.set()
+        if self._thread and self._thread.is_alive():
             self._thread.join(timeout=3.0)
-        self._cores.clear()
+        self._thread = None

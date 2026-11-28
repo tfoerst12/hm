@@ -212,7 +212,7 @@ class HotmailRunner:
                         "config",
                         "vpn_config.json",
                     )
-                    self._internal_rotator = VPNToProxyManager(config_path=vpn_cfg, proxy_count=5)
+                    self._internal_rotator = VPNToProxyManager(config_path=vpn_cfg, proxy_count=3)
                     proxies = self._internal_rotator.start()
                     if proxies and self.runtime_config.proxy_file:
                         try:

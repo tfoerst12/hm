@@ -59,7 +59,7 @@ class DockerManagerOrchestrator:
         self.ledger = DockerManagerLedger(data_dir=data_dir)
         self.proxies: List[str] = []
         self.batch_size = 500
-        self.thread_count = 5
+        self.thread_count = 3
         self.timeout_seconds = 15
         self.use_proxy = True
         self.nord_username: str = os.environ.get("NORD_USERNAME", "").strip()
@@ -125,6 +125,27 @@ class DockerManagerOrchestrator:
         with self._lock:
             self.nord_username = str(username or "").strip()
             self.nord_password = str(password or "").strip()
+
+    def reset_error_workers(self) -> int:
+        """Khoi phuc cac worker dang bi ERROR (do sai NordVPN/treo cu) va thu hoi tai khoan ket."""
+        with self._lock:
+            nodes = [n for n in self.workers.values() if n.state == "error"]
+        recovered = 0
+        for node in nodes:
+            try:
+                requests.post(f"{node.url}/stop", timeout=8.0)
+            except Exception:
+                pass
+            cnt = self.ledger.reclaim_from_worker(node.url)
+            node.state = "stopped"
+            node.cooldown_until = 0.0
+            node.dispatched_at = 0.0
+            node.last_progress_at = 0.0
+            node.last_progress_sig = None
+            recovered += 1
+            if cnt:
+                logger.info("Reset ERROR worker %s va thu hoi %d tai khoan.", node.url, cnt)
+        return recovered
 
     def submit_from_client(
         self,
@@ -370,6 +391,15 @@ class DockerManagerOrchestrator:
                     node.state = "stopped"
                     node.cooldown_until = time.time() + 45.0
                     logger.warning("Worker %s bi treo RUNNING qua 120s khong tien trien, gui lenh /stop va thu hoi.", node.url)
+            elif node.is_online and node.state == "error":
+                dead = True
+                try:
+                    requests.post(f"{node.url}/stop", timeout=6.0)
+                except Exception:
+                    pass
+                node.state = "stopped"
+                node.cooldown_until = time.time() + 30.0
+                logger.warning("Worker %s o trang thai ERROR, gui /stop de reset va thu hoi tai khoan.", node.url)
             elif node.is_online and node.state in ("idle", "completed", "stopped"):
                 out_pending = int(node.outbox_counts.get("pending_accounts", 0))
                 out_non_ok = int(node.outbox_counts.get("outbox_non_ok", 0))
