@@ -1,8 +1,8 @@
 """
 Entry point Docker Proxy Server:
-- Quan ly 100 proxy NordVPN US (hoac so luong theo config/vpn_config.json).
+- Quan ly 300 proxy NordVPN US (hoac so luong theo config/vpn_config.json), dung lan luot va chi tao bu khi con <= 100 proxy.
 - Cap lan luot proxy chua dung qua POST /lease_proxies cho nhieu worker_check.
-- Nhan tin hieu proxy da su dung qua POST /release_proxy de doi sang IP moi khac hoan toan, xoay vong lien tuc.
+- Nhan tin hieu proxy da su dung qua POST /release_proxy, chi nap bu hang loat khi con <= 100 IP san sang.
 """
 
 from __future__ import annotations

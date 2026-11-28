@@ -11,14 +11,19 @@ from collections import deque
 import json
 import logging
 import os
+import random
 import threading
 import time
 from typing import Any, Deque, Dict, List, Optional, Set
+import urllib.error
 import urllib.request
 
 logger = logging.getLogger("DockerProxyPool")
 
 NORD_API_BASE = "https://api.nordvpn.com/v1"
+CATALOG_REFRESH_INTERVAL_SECONDS = 1800.0
+API_429_COOLDOWN_INITIAL = 120.0
+API_429_COOLDOWN_MAX = 900.0
 COUNTRY_FALLBACK = {
     "US": 228, "UK": 227, "GB": 227, "SG": 195, "JP": 108,
     "DE": 81, "FR": 74, "VN": 234, "CA": 38, "AU": 13,
@@ -33,7 +38,8 @@ def load_proxy_config(config_path: str) -> Dict[str, Any]:
         "nord_username": "",
         "nord_password": "",
         "nord_base_port": 8001,
-        "nord_proxy_count": 100,
+        "nord_proxy_count": 300,
+        "nord_refill_threshold": 100,
         "nord_default_country": "US",
         "lease_ttl_seconds": 120,
         "expose_local_ports": False,
@@ -54,6 +60,11 @@ def load_proxy_config(config_path: str) -> Dict[str, Any]:
     if os.environ.get("NORD_PROXY_COUNT"):
         try:
             cfg["nord_proxy_count"] = max(1, int(os.environ["NORD_PROXY_COUNT"]))
+        except Exception:
+            pass
+    if os.environ.get("NORD_REFILL_THRESHOLD"):
+        try:
+            cfg["nord_refill_threshold"] = max(0, int(os.environ["NORD_REFILL_THRESHOLD"]))
         except Exception:
             pass
     if os.environ.get("EXPOSE_LOCAL_PORTS") in ("1", "true", "TRUE", "yes"):
@@ -100,18 +111,21 @@ def parse_nord_server_record(s: Dict[str, Any], default_country: str = "US") -> 
 
 
 class NordProxyPool:
-    """Quan ly 100 slot proxy NordVPN US, cap phat lan luot va doi IP moi khi tra lai."""
+    """Quan ly 300 slot proxy NordVPN US, dung lan luot va chi tao bu khi con <= 100 IP san sang."""
 
     def __init__(self, config_path: str, data_dir: str) -> None:
         self.config_path = config_path
         self.data_dir = data_dir
         os.makedirs(self.data_dir, exist_ok=True)
         self.nord_file = os.path.join(self.data_dir, "nord.json")
+        self.catalog_file = os.path.join(self.data_dir, "nord_catalog.json")
 
         self.cfg = load_proxy_config(config_path)
         self._load_persisted_nord()
 
-        self.slot_count = max(1, int(self.cfg.get("nord_proxy_count", 100) or 100))
+        self.slot_count = max(1, int(self.cfg.get("nord_proxy_count", 300) or 300))
+        raw_thresh = int(self.cfg.get("nord_refill_threshold", 100) or 100)
+        self.refill_threshold = min(self.slot_count - 1, max(1, raw_thresh)) if self.slot_count > 1 else 0
         self.base_port = int(self.cfg.get("nord_base_port", 8001) or 8001)
         self.country = str(self.cfg.get("nord_default_country", "US") or "US").strip().upper()
         self.lease_ttl = max(30.0, float(self.cfg.get("lease_ttl_seconds", 120) or 120))
@@ -138,16 +152,23 @@ class NordProxyPool:
             for i in range(self.slot_count)
         ]
         self._lease_cursor = 0
-        self._reserve_queue: Deque[Dict[str, Any]] = deque()
+        self._catalog: List[Dict[str, Any]] = []
+        self._catalog_cursor = 0
+        self._catalog_fetched_at = 0.0
+        self._api_cooldown_until = 0.0
+        self._api_retry_delay = API_429_COOLDOWN_INITIAL
         self._recently_used_order: Deque[tuple[str, str]] = deque(maxlen=2000)
         self._recently_used_set: Set[str] = set()
         self._recently_used_hosts: Set[str] = set()
-        self._catalog_offset = 0
 
         self.total_leases = 0
         self.total_rotations = 0
         self.last_error = ""
         self._on_slot_updated_cb = None
+
+        self._load_persisted_catalog()
+        with self._lock:
+            self._assign_empty_slots_locked()
 
         self._bg_thread = threading.Thread(target=self._replenisher_loop, daemon=True, name="NordPoolReplenisher")
         self._bg_thread.start()
@@ -222,129 +243,152 @@ class NordProxyPool:
             if s.get("proxy_hostname") and s["slot_id"] != exclude_slot_id
         }
 
-    def _fetch_nord_nodes(
-        self,
-        target_count: int = 160,
-        skip_ips: Optional[Set[str]] = None,
-        skip_hosts: Optional[Set[str]] = None,
-    ) -> List[Dict[str, Any]]:
-        """Phan trang API NordVPN US de lay du node moi, tuyet doi khong trung IP/host."""
-        c_id = COUNTRY_FALLBACK.get(self.country, 228)
-        skip_i = skip_ips or set()
-        skip_h = skip_hosts or set()
-        parsed: List[Dict[str, Any]] = []
-        seen_local_ips: Set[str] = set()
-        seen_local_hosts: Set[str] = set()
+    def _load_persisted_catalog(self) -> None:
+        if not os.path.exists(self.catalog_file):
+            return
+        try:
+            with open(self.catalog_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return
+            if str(data.get("country", "") or "").upper() != self.country:
+                return
+            nodes = data.get("nodes", [])
+            if isinstance(nodes, list) and nodes:
+                clean = self._dedupe_catalog(nodes)
+                if clean:
+                    random.shuffle(clean)
+                    with self._lock:
+                        self._catalog = clean
+                        self._catalog_fetched_at = float(data.get("fetched_at", 0.0) or 0.0)
+                    logger.info("Da nap cache catalog %d proxy NordVPN tu dia.", len(clean))
+        except Exception as exc:
+            logger.debug("Loi doc %s: %s", self.catalog_file, exc)
 
-        for page_try in range(8):
-            url = f"{NORD_API_BASE}/servers?limit=200&offset={self._catalog_offset}&filters[country_id]={c_id}"
+    def _save_persisted_catalog(self, nodes: List[Dict[str, Any]], fetched_at: float) -> None:
+        try:
+            with open(self.catalog_file, "w", encoding="utf-8") as f:
+                json.dump(
+                    {"country": self.country, "fetched_at": fetched_at, "nodes": nodes},
+                    f,
+                    ensure_ascii=False,
+                )
+        except Exception as exc:
+            logger.debug("Loi luu %s: %s", self.catalog_file, exc)
+
+    @staticmethod
+    def _dedupe_catalog(nodes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        seen_ips: Set[str] = set()
+        seen_hosts: Set[str] = set()
+        out: List[Dict[str, Any]] = []
+        for item in nodes:
+            if not isinstance(item, dict):
+                continue
+            ip = str(item.get("station_ip", "") or "").strip()
+            host = str(item.get("proxy_hostname", "") or "").strip()
+            h_low = host.lower()
+            if not ip or not h_low or ip in seen_ips or h_low in seen_hosts:
+                continue
+            seen_ips.add(ip)
+            seen_hosts.add(h_low)
+            out.append({
+                "proxy_hostname": host,
+                "proxy_port": int(item.get("proxy_port", 89) or 89),
+                "station_ip": ip,
+                "country": str(item.get("country", "") or ""),
+                "city": str(item.get("city", "") or ""),
+            })
+        return out
+
+    def _refresh_catalog_from_api(self, force: bool = False) -> bool:
+        """Tai toan bo danh sach proxy SSL trong 1 request va cache 30 phut, co backoff khi bi 429."""
+        with self._fetch_lock:
+            now = time.time()
+            with self._lock:
+                has_catalog = bool(self._catalog)
+                catalog_age = now - self._catalog_fetched_at
+                cooldown_until = self._api_cooldown_until
+            if not force and has_catalog and catalog_age < CATALOG_REFRESH_INTERVAL_SECONDS:
+                return True
+            if now < cooldown_until:
+                return has_catalog
+
+            c_id = COUNTRY_FALLBACK.get(self.country, 228)
+            url = (
+                f"{NORD_API_BASE}/servers?limit=5000&filters[country_id]={c_id}"
+                "&filters[servers_technologies][identifier]=proxy_ssl"
+            )
             try:
-                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0.0.0"})
-                with urllib.request.urlopen(req, timeout=15) as resp:
+                req = urllib.request.Request(
+                    url,
+                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0.0.0"},
+                )
+                with urllib.request.urlopen(req, timeout=25) as resp:
                     raw = json.loads(resp.read().decode("utf-8"))
-                if not isinstance(raw, list) or not raw:
-                    self._catalog_offset = 0
-                    break
-                for item in raw:
-                    node = parse_nord_server_record(item, self.country)
-                    if not node:
-                        continue
-                    ip = node["station_ip"]
-                    host = node["proxy_hostname"].strip().lower()
-                    if ip in seen_local_ips or host in seen_local_hosts:
-                        continue
-                    if ip in skip_i or host in skip_h:
-                        continue
-                    seen_local_ips.add(ip)
-                    seen_local_hosts.add(host)
-                    parsed.append(node)
-                self._catalog_offset = (self._catalog_offset + 200) if len(raw) >= 150 else 0
-                if len(parsed) >= target_count or self._catalog_offset == 0:
-                    break
+                parsed_raw = []
+                if isinstance(raw, list):
+                    for item in raw:
+                        rec = parse_nord_server_record(item, self.country)
+                        if rec:
+                            parsed_raw.append(rec)
+                clean = self._dedupe_catalog(parsed_raw)
+                if not clean:
+                    raise RuntimeError("NordVPN API tra ve danh sach proxy rong")
+
+                random.shuffle(clean)
+                fetched_at = time.time()
+                with self._lock:
+                    self._catalog = clean
+                    self._catalog_cursor = 0
+                    self._catalog_fetched_at = fetched_at
+                    self._api_cooldown_until = 0.0
+                    self._api_retry_delay = API_429_COOLDOWN_INITIAL
+                    self.last_error = ""
+                self._save_persisted_catalog(clean, fetched_at)
+                logger.info("Da tai va cache %d proxy NordVPN %s trong 1 request.", len(clean), self.country)
+                return True
+            except urllib.error.HTTPError as exc:
+                retry_after = 0.0
+                try:
+                    ra_val = exc.headers.get("Retry-After") if exc.headers else None
+                    if ra_val:
+                        retry_after = float(ra_val)
+                except Exception:
+                    retry_after = 0.0
+                with self._lock:
+                    wait_s = max(self._api_retry_delay, retry_after) if exc.code == 429 else min(self._api_retry_delay, 180.0)
+                    self._api_cooldown_until = time.time() + wait_s
+                    self._api_retry_delay = min(API_429_COOLDOWN_MAX, self._api_retry_delay * 2.0)
+                    if not self._catalog:
+                        self.last_error = f"Loi lay NordVPN API: HTTP Error {exc.code}: {exc.reason}"
+                    else:
+                        self.last_error = ""
+                logger.warning("NordVPN API HTTP %s -> tam hoan %.0fs (cache hien co: %d node).", exc.code, wait_s, len(self._catalog))
+                return bool(self._catalog)
             except Exception as exc:
-                self.last_error = f"Loi lay NordVPN API: {exc}"
-                logger.warning("Loi goi NordVPN API %s: %s", url, exc)
-                break
-        return parsed
+                with self._lock:
+                    wait_s = min(self._api_retry_delay, 180.0)
+                    self._api_cooldown_until = time.time() + wait_s
+                    self._api_retry_delay = min(API_429_COOLDOWN_MAX, self._api_retry_delay * 2.0)
+                    if not self._catalog:
+                        self.last_error = f"Loi lay NordVPN API: {exc}"
+                logger.warning("Loi goi NordVPN API: %s -> tam hoan %.0fs.", exc, wait_s)
+                return bool(self._catalog)
+
+    def _assign_empty_slots_locked(self) -> int:
+        filled = 0
+        for slot in self.slots:
+            if slot["status"] == "empty" or not slot.get("proxy_hostname"):
+                node = self._pop_fresh_node_locked()
+                if node is not None and self._assign_node(slot, node):
+                    filled += 1
+        return filled
 
     def _fill_reserve_and_slots(self) -> None:
-        with self._fetch_lock:
-            with self._lock:
-                empty_count = sum(1 for s in self.slots if s["status"] == "empty" or not s.get("proxy_hostname"))
-                need_reserve = max(0, 60 - len(self._reserve_queue))
-                need_total = empty_count + need_reserve
-                if need_total <= 0:
-                    return
-                skip_ips = self._active_ips() | {n["station_ip"] for n in self._reserve_queue} | self._recently_used_set
-                skip_hosts = (
-                    self._active_hosts()
-                    | {n["proxy_hostname"].strip().lower() for n in self._reserve_queue}
-                    | self._recently_used_hosts
-                )
-
-            fetched = self._fetch_nord_nodes(
-                target_count=max(need_total, 150),
-                skip_ips=skip_ips,
-                skip_hosts=skip_hosts,
-            )
-            if not fetched:
-                # Neu da xoay het toan bo kho IP My -> xoa lich su da dung nhung VAN CAM trung IP dang active/reserve
-                with self._lock:
-                    has_history = bool(self._recently_used_set)
-                    if has_history:
-                        self._recently_used_order.clear()
-                        self._recently_used_set.clear()
-                        self._recently_used_hosts.clear()
-                        self._catalog_offset = 0
-                        skip_ips = self._active_ips() | {n["station_ip"] for n in self._reserve_queue}
-                        skip_hosts = self._active_hosts() | {n["proxy_hostname"].strip().lower() for n in self._reserve_queue}
-                if has_history:
-                    fetched = self._fetch_nord_nodes(
-                        target_count=max(need_total, 150),
-                        skip_ips=skip_ips,
-                        skip_hosts=skip_hosts,
-                    )
-            if not fetched:
-                return
-
-            with self._lock:
-                active = self._active_ips()
-                active_h = self._active_hosts()
-                reserve_ips = {n["station_ip"] for n in self._reserve_queue}
-                reserve_hosts = {n["proxy_hostname"].strip().lower() for n in self._reserve_queue}
-
-                fresh_candidates = [
-                    n for n in fetched
-                    if n["station_ip"] not in active
-                    and n["proxy_hostname"].strip().lower() not in active_h
-                    and n["station_ip"] not in reserve_ips
-                    and n["proxy_hostname"].strip().lower() not in reserve_hosts
-                    and n["station_ip"] not in self._recently_used_set
-                    and n["proxy_hostname"].strip().lower() not in self._recently_used_hosts
-                ]
-
-                idx = 0
-                for slot in self.slots:
-                    if (slot["status"] == "empty" or not slot.get("proxy_hostname")) and idx < len(fresh_candidates):
-                        while idx < len(fresh_candidates):
-                            node = fresh_candidates[idx]
-                            idx += 1
-                            if self._assign_node(slot, node):
-                                break
-
-                active_after = self._active_ips()
-                active_h_after = self._active_hosts()
-                for node in fresh_candidates[idx:]:
-                    if len(self._reserve_queue) >= 120:
-                        break
-                    ip = node["station_ip"]
-                    host = node["proxy_hostname"].strip().lower()
-                    if ip in active_after or host in active_h_after or ip in reserve_ips or host in reserve_hosts:
-                        continue
-                    self._reserve_queue.append(node)
-                    reserve_ips.add(ip)
-                    reserve_hosts.add(host)
-                self.last_error = ""
+        self._refresh_catalog_from_api(force=False)
+        with self._lock:
+            all_empty = all(s["status"] == "empty" or not s.get("proxy_hostname") for s in self.slots)
+            self._maybe_batch_refill_locked(force=all_empty, count_rotation=(self.total_leases > 0))
 
     def _assign_node(self, slot: Dict[str, Any], node: Dict[str, Any]) -> bool:
         ip = str(node.get("station_ip", "") or "").strip()
@@ -370,74 +414,89 @@ class NordProxyPool:
         return True
 
     def _pop_fresh_node_locked(self, exclude_ip: str = "", exclude_host: str = "") -> Optional[Dict[str, Any]]:
+        total = len(self._catalog)
+        if total == 0:
+            return None
         active = self._active_ips()
         active_h = self._active_hosts()
-        attempts = len(self._reserve_queue)
-        for _ in range(attempts):
-            cand = self._reserve_queue.popleft()
-            ip = str(cand.get("station_ip", "") or "").strip()
-            host = str(cand.get("proxy_hostname", "") or "").strip().lower()
-            if not ip or not host or ip == exclude_ip or host == exclude_host:
-                continue
-            if ip in active or host in active_h:
-                continue
-            if ip in self._recently_used_set or host in self._recently_used_hosts:
-                continue
-            return cand
+
+        for skip_recent in (True, False):
+            for _ in range(total):
+                idx = self._catalog_cursor % total
+                self._catalog_cursor = (idx + 1) % total
+                cand = self._catalog[idx]
+                ip = cand["station_ip"]
+                host = cand["proxy_hostname"].strip().lower()
+                if ip == exclude_ip or host == exclude_host:
+                    continue
+                if ip in active or host in active_h:
+                    continue
+                if skip_recent and (ip in self._recently_used_set or host in self._recently_used_hosts):
+                    continue
+                return cand
+            # Chi xoa lich su khi da di qua tron kho catalog trong RAM, tuyet doi khong xoa khi loi API
+            if skip_recent and self._recently_used_set and total > (len(active) + 10):
+                self._recently_used_order.clear()
+                self._recently_used_set.clear()
+                self._recently_used_hosts.clear()
+            else:
+                break
         return None
 
-    def _rotate_slot_locked(self, slot: Dict[str, Any]) -> bool:
+    def _retire_slot_locked(self, slot: Dict[str, Any]) -> None:
+        """Danh dau slot da dung xong (chua tao IP moi ngay de giam tan suat doi IP)."""
         old_ip = str(slot.get("station_ip", "") or "").strip()
         old_host = str(slot.get("proxy_hostname", "") or "").strip().lower()
         if old_ip or old_host:
             self._record_used_ip(old_ip, old_host)
-
-        # Xoa ngay IP cu tren slot de tuyet doi khong bao gio dung lap lai IP cu
         slot["proxy_hostname"] = ""
         slot["station_ip"] = ""
         slot["leased_by"] = ""
         slot["leased_at"] = 0.0
-        slot["status"] = "rotating"
+        slot["status"] = "empty"
 
-        node = self._pop_fresh_node_locked(exclude_ip=old_ip, exclude_host=old_host)
-        if node is None:
+    def _maybe_batch_refill_locked(self, force: bool = False, count_rotation: bool = True) -> int:
+        """Chi nap bu hang loat cac slot da dung khi so proxy san sang giam con <= refill_threshold (100)."""
+        ready_count = sum(1 for s in self.slots if s["status"] == "ready" and s.get("proxy_hostname"))
+        if not force and ready_count > self.refill_threshold:
+            return 0
+        if not self._catalog:
             self._lock.release()
             try:
-                self._fill_reserve_and_slots()
+                self._refresh_catalog_from_api(force=False)
             finally:
                 self._lock.acquire()
-            node = self._pop_fresh_node_locked(exclude_ip=old_ip, exclude_host=old_host)
-
-        if node is not None and self._assign_node(slot, node):
-            self.total_rotations += 1
-            self._replenish_event.set()
-            return True
-
-        # Neu tam thoi chua co IP moi khong trung -> de trang thai empty cho vong nap ke tiep
-        slot["status"] = "empty"
-        return False
+        if not self._catalog:
+            return 0
+        filled = self._assign_empty_slots_locked()
+        if filled > 0:
+            if count_rotation:
+                self.total_rotations += filled
+            logger.info("Da nap bu %d proxy (ready: %d/%d).", filled, sum(1 for s in self.slots if s["status"] == "ready"), self.slot_count)
+        return filled
 
     def _reclaim_expired_locked(self) -> int:
         now = time.time()
         reclaimed = 0
         for slot in self.slots:
             if slot["status"] == "leased" and slot["leased_at"] > 0 and (now - slot["leased_at"]) > self.lease_ttl:
-                self._rotate_slot_locked(slot)
+                self._retire_slot_locked(slot)
                 reclaimed += 1
+        if reclaimed > 0:
+            self._maybe_batch_refill_locked(force=False)
         return reclaimed
 
     def lease_proxies(self, count: int = 3, worker_id: str = "") -> List[Dict[str, Any]]:
-        """Cap lan luot `count` proxy chua dung theo thu tu vong tron 0..99."""
+        """Cap lan luot `count` proxy chua dung theo thu tu vong tron 0..299."""
         need = max(1, min(int(count or 1), self.slot_count))
         with self._lock:
-            if all(s["status"] == "empty" for s in self.slots):
-                self._lock.release()
-                try:
-                    self._fill_reserve_and_slots()
-                finally:
-                    self._lock.acquire()
-
             self._reclaim_expired_locked()
+            ready_now = sum(1 for s in self.slots if s["status"] == "ready" and s.get("proxy_hostname"))
+            if ready_now == 0:
+                self._maybe_batch_refill_locked(force=True)
+            elif ready_now <= self.refill_threshold:
+                self._maybe_batch_refill_locked(force=False)
+
             leased: List[Dict[str, Any]] = []
             now = time.time()
             n = len(self.slots)
@@ -465,12 +524,13 @@ class NordProxyPool:
                         "city": slot["city"],
                     })
 
-            self._replenish_event.set()
+            if sum(1 for s in self.slots if s["status"] == "ready") <= self.refill_threshold:
+                self._replenish_event.set()
             return leased
 
     def release_proxies(self, slot_ids: List[int], rotate: bool = True) -> Dict[str, Any]:
-        """Danh dau slot da dung va doi sang IP NordVPN moi de khong lap lai IP cu."""
-        rotated_slots: List[Dict[str, Any]] = []
+        """Danh dau slot da dung xong; chi nap bu hang loat khi con <= 100 IP san sang."""
+        released_slots: List[Dict[str, Any]] = []
         with self._lock:
             for raw_id in slot_ids:
                 try:
@@ -481,18 +541,19 @@ class NordProxyPool:
                     continue
                 slot = self.slots[sid]
                 if rotate:
-                    self._rotate_slot_locked(slot)
+                    self._retire_slot_locked(slot)
                 else:
                     slot["status"] = "ready" if slot.get("proxy_hostname") else "empty"
                     slot["leased_by"] = ""
                     slot["leased_at"] = 0.0
-                rotated_slots.append({
+                released_slots.append({
                     "slot_id": sid,
                     "station_ip": slot.get("station_ip", ""),
                     "proxy_hostname": slot.get("proxy_hostname", ""),
                     "status": slot["status"],
                 })
-        return {"rotated": len(rotated_slots), "slots": rotated_slots}
+            refilled = self._maybe_batch_refill_locked(force=False) if rotate else 0
+        return {"rotated": refilled, "retired": len(released_slots), "slots": released_slots}
 
     def get_status(self) -> Dict[str, Any]:
         with self._lock:
@@ -508,9 +569,10 @@ class NordProxyPool:
                 "ready_slots": ready,
                 "leased_slots": leased,
                 "rotating_slots": rotating,
+                "refill_threshold": self.refill_threshold,
                 "unique_active_ips": len(set(active_ips_list)),
                 "duplicate_active_ips": len(active_ips_list) - len(set(active_ips_list)),
-                "reserve_count": len(self._reserve_queue),
+                "reserve_count": max(0, len(self._catalog) - len(active_ips_list)),
                 "used_history_count": len(self._recently_used_set),
                 "total_leases": self.total_leases,
                 "total_rotations": self.total_rotations,
