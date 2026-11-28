@@ -33,6 +33,22 @@ def extract_email(raw: str) -> str:
     return m.group(1).lower() if m else ""
 
 
+def extract_account_key(raw: str) -> str:
+    """Trich xuat khoa duy nhat email:password (bo qua phan mo ta sau ' | ')."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    head = text.split(" | ", 1)[0].strip()
+    for sep in (":", "|", "\t"):
+        if sep in head:
+            left, right = head.split(sep, 1)
+            m = _EMAIL_RE.search(left.strip())
+            pwd = right.strip()
+            if m and pwd:
+                return f"{m.group(1).lower()}:{pwd}"
+    return extract_email(head)
+
+
 class JobLedger:
     """Quan ly vong doi 100% tai khoan tu luc nhap vao den khi co ket qua cuoi cung."""
 
@@ -84,19 +100,28 @@ class JobLedger:
             self.output_dir = new_dir
             os.makedirs(self.output_dir, exist_ok=True)
 
+    def _resolve_entry_key(self, raw_account: str, email_fallback: str = "") -> str:
+        k = extract_account_key(raw_account)
+        if k and k in self.entries:
+            return k
+        em = (email_fallback or extract_email(raw_account)).strip().lower()
+        if em and em in self.entries:
+            return em
+        return k or em
+
     def enqueue_valid_accounts(self, accounts: List[str]) -> int:
-        """Them cac tai khoan valid vao so cai voi trang thai pending."""
+        """Them cac tai khoan valid vao so cai voi trang thai pending (trung ca email lan pass moi bo qua)."""
         added = 0
         with self._lock:
             for acc in accounts:
                 clean = str(acc).strip()
-                em = extract_email(clean)
-                if not em:
+                key = extract_account_key(clean)
+                if not key:
                     continue
-                if em in self.entries and self.entries[em].get("status") == "done":
+                if key in self.entries and self.entries[key].get("status") == "done":
                     continue
-                if em not in self.entries:
-                    self.entries[em] = {
+                if key not in self.entries:
+                    self.entries[key] = {
                         "account": clean,
                         "status": "pending",
                         "worker": "",
@@ -119,11 +144,11 @@ class JobLedger:
         now = time.time()
         with self._lock:
             for acc in accounts:
-                em = extract_email(acc)
-                if em in self.entries and self.entries[em].get("status") != "done":
-                    self.entries[em]["status"] = "dispatched"
-                    self.entries[em]["worker"] = worker_url
-                    self.entries[em]["dispatched_at"] = now
+                key = self._resolve_entry_key(acc)
+                if key in self.entries and self.entries[key].get("status") != "done":
+                    self.entries[key]["status"] = "dispatched"
+                    self.entries[key]["worker"] = worker_url
+                    self.entries[key]["dispatched_at"] = now
             self._save()
 
     def reclaim_from_worker(self, worker_url: str) -> int:
@@ -159,8 +184,9 @@ class JobLedger:
                 line = str(item.get("line", "")).strip()
                 if line:
                     grouped.setdefault(cat, []).append(line)
-                if em in self.entries:
-                    self.entries[em]["status"] = "done"
+                key = self._resolve_entry_key(line, em)
+                if key in self.entries:
+                    self.entries[key]["status"] = "done"
                 if item_id:
                     ack_ids.append(item_id)
 
@@ -205,8 +231,9 @@ class JobLedger:
                 else:
                     no_service_lines.append(acc)
 
-                if em in self.entries:
-                    self.entries[em]["status"] = "done"
+                key = self._resolve_entry_key(acc, em)
+                if key in self.entries:
+                    self.entries[key]["status"] = "done"
                 if item_id:
                     ack_ids.append(item_id)
 

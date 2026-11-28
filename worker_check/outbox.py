@@ -41,6 +41,30 @@ def extract_email(raw_line: str) -> Optional[str]:
     return m.group(1).lower() if m else None
 
 
+def extract_account_key(raw_line: str) -> Optional[str]:
+    """Tach khoa duy nhat email:password (trung ca email va pass moi xem la trung)."""
+    text = str(raw_line or "").strip()
+    if not text:
+        return None
+    if text.startswith("{") and text.endswith("}"):
+        try:
+            obj = json.loads(text)
+            candidate = obj.get("account") or obj.get("email") or ""
+            if candidate:
+                text = str(candidate).strip()
+        except Exception:
+            pass
+    head = text.split(" | ", 1)[0].strip()
+    for sep in (":", "|", "\t"):
+        if sep in head:
+            left, right = head.split(sep, 1)
+            m = _EMAIL_RE.search(left.strip())
+            pwd = right.strip()
+            if m and pwd:
+                return f"{m.group(1).lower()}:{pwd}"
+    return extract_email(head)
+
+
 def _fsync_file(f) -> None:
     try:
         os.fsync(f.fileno())
@@ -100,9 +124,9 @@ class WorkerCheckOutbox:
             except Exception:
                 return []
 
-    def remove_pending_emails(self, completed_emails: Set[str]) -> None:
-        """Xoa cac email da check xong khoi pending_accounts.txt."""
-        if not completed_emails:
+    def remove_pending_emails(self, completed_keys: Set[str]) -> None:
+        """Xoa cac tai khoan da check xong (khop theo email:password hoac email) khoi pending_accounts.txt."""
+        if not completed_keys:
             return
         with self._lock:
             current = self.load_pending_accounts()
@@ -110,7 +134,8 @@ class WorkerCheckOutbox:
                 return
             remaining = [
                 ln for ln in current
-                if (extract_email(ln) or "") not in completed_emails
+                if (extract_account_key(ln) or "") not in completed_keys
+                and (extract_email(ln) or "") not in completed_keys
             ]
             self._write_lines(self.pending_file, remaining)
 
@@ -120,20 +145,20 @@ class WorkerCheckOutbox:
             return 0
         with self._lock:
             existing_rows = self._read_jsonl(self.ok_outbox_file)
-            existing_emails = {
-                extract_email(r.get("account", "") or r.get("email", "")) for r in existing_rows
+            existing_keys = {
+                extract_account_key(r.get("account", "") or r.get("email", "")) for r in existing_rows
             }
             added = 0
             with open(self.ok_outbox_file, "a", encoding="utf-8") as f:
                 for item in items:
-                    em = extract_email(item.get("account", "") or item.get("email", ""))
-                    if em and em in existing_emails:
+                    key = extract_account_key(item.get("account", "") or item.get("email", ""))
+                    if key and key in existing_keys:
                         continue
                     row = dict(item)
                     row.setdefault("id", str(uuid.uuid4()))
                     f.write(json.dumps(row, ensure_ascii=False) + "\n")
-                    if em:
-                        existing_emails.add(em)
+                    if key:
+                        existing_keys.add(key)
                     added += 1
                 f.flush()
                 _fsync_file(f)
@@ -145,22 +170,28 @@ class WorkerCheckOutbox:
             return 0
         with self._lock:
             existing_rows = self._read_jsonl(self.non_ok_outbox_file)
-            existing_emails = {r.get("email", "").lower() for r in existing_rows if r.get("email")}
+            existing_keys = {
+                extract_account_key(r.get("line", "") or r.get("email", ""))
+                for r in existing_rows
+                if r.get("line") or r.get("email")
+            }
             added = 0
             with open(self.non_ok_outbox_file, "a", encoding="utf-8") as f:
                 for rec in records:
                     em = (rec.get("email") or "").lower()
-                    if em and em in existing_emails:
+                    line = rec.get("line", "")
+                    key = extract_account_key(line or em)
+                    if key and key in existing_keys:
                         continue
                     row = {
                         "id": str(uuid.uuid4()),
                         "email": em,
                         "category": rec.get("category", "error"),
-                        "line": rec.get("line", ""),
+                        "line": line,
                     }
                     f.write(json.dumps(row, ensure_ascii=False) + "\n")
-                    if em:
-                        existing_emails.add(em)
+                    if key:
+                        existing_keys.add(key)
                     added += 1
                 f.flush()
                 _fsync_file(f)

@@ -178,12 +178,50 @@ class VPNToProxyManager:
             "status": "ONLINE",
         }
 
-    async def _recover_port(self, port: int, err: str = "") -> bool:
-        """Thay node NordVPN moi cho cong bi loi (chong goi chong cheo)."""
-        if "407" in err:
-            self.last_error = "NordVPN tu choi tai khoan (407). Vui long kiem tra Service Credentials."
-            return False
+    async def _probe_node_direct(self, node: Dict[str, Any], timeout: float = 5.0) -> tuple[bool, str]:
+        """Kiem tra truc tiep node NordVPN SSL bang HTTP CONNECT truoc khi gan vao port."""
+        import base64
+        import ssl
 
+        host = str(node.get("proxy_hostname", "") or "")
+        port = int(node.get("proxy_port", 89) or 89)
+        nord_user = str(self.cfg.get("nord_username", "") or "").strip()
+        nord_pass = str(self.cfg.get("nord_password", "") or "").strip()
+        if not host or not nord_user or not nord_pass:
+            return False, "Thieu thong tin node hoac credentials"
+
+        writer: Optional[asyncio.StreamWriter] = None
+        try:
+            ctx = ssl.create_default_context()
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(host, port, ssl=ctx, server_hostname=host),
+                timeout=timeout,
+            )
+            creds = base64.b64encode(f"{nord_user}:{nord_pass}".encode()).decode()
+            req = (
+                f"CONNECT login.microsoftonline.com:443 HTTP/1.1\r\n"
+                f"Host: login.microsoftonline.com:443\r\n"
+                f"Proxy-Authorization: Basic {creds}\r\n"
+                f"Proxy-Connection: keep-alive\r\n\r\n"
+            ).encode("latin-1")
+            writer.write(req)
+            await asyncio.wait_for(writer.drain(), timeout=timeout)
+            line = await asyncio.wait_for(reader.readline(), timeout=timeout)
+            if b"200" in line:
+                return True, "OK"
+            text = line.decode("latin-1", errors="replace").strip()
+            return False, text
+        except Exception as exc:
+            return False, str(exc)
+        finally:
+            if writer:
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+
+    async def _recover_port(self, port: int, err: str = "") -> bool:
+        """Thay node NordVPN moi da duoc kiem tra song truc tiep cho cong bi loi."""
         lock = self._port_locks.setdefault(port, asyncio.Lock())
         if lock.locked():
             async with lock:
@@ -195,24 +233,18 @@ class VPNToProxyManager:
             if old_station:
                 self._failed_ips[old_station] = time.time()
 
-            for _ in range(3):
+            for attempt in range(4):
                 node = await self._next_node()
                 if not node:
                     return False
-                self._apply_node_to_port(port, node)
-                ok, _, msg = await check_proxy_alive(
-                    host=self.listen_host,
-                    port=port,
-                    auth_user=self.auth_user,
-                    auth_pass=self.auth_pass,
-                    timeout=6.0,
-                )
+                ok, msg = await self._probe_node_direct(node, timeout=5.0)
                 if ok:
+                    self._apply_node_to_port(port, node)
                     logger.info("Port %d da doi sang node %s (%s)", port, node["proxy_hostname"], node.get("station_ip", ""))
                     return True
                 if "407" in msg:
                     self.last_error = msg
-                    return False
+                    await asyncio.sleep(0.6 * (attempt + 1))
                 self._failed_ips[node.get("station_ip", "")] = time.time()
             return False
 
@@ -230,10 +262,15 @@ class VPNToProxyManager:
         self._pool_index = 0
         rotated = 0
         for port in sorted(self.proxies.keys()):
-            node = await self._next_node()
-            if node:
-                self._apply_node_to_port(port, node)
-                rotated += 1
+            for _ in range(2):
+                node = await self._next_node()
+                if not node:
+                    break
+                ok, _ = await self._probe_node_direct(node, timeout=5.0)
+                if ok:
+                    self._apply_node_to_port(port, node)
+                    rotated += 1
+                    break
         return rotated
 
     async def _bootstrap_and_run(self) -> None:

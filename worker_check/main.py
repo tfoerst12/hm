@@ -29,7 +29,7 @@ from core.client_store import ClientStore
 from core.hotmail.config import RuntimeConfig, _build_output_paths
 from core.hotmail_runner import HotmailRunner
 from vpn_proxy import VPNToProxyManager
-from outbox import WorkerCheckOutbox, extract_email
+from outbox import WorkerCheckOutbox, extract_account_key, extract_email
 from realtime_pusher import RealtimeResultPusher
 
 logging.basicConfig(
@@ -328,26 +328,26 @@ class WorkerCheckService:
         os.makedirs(RUNNER_OUTPUT_DIR, exist_ok=True)
 
     def _harvest_runner_outputs(self) -> None:
-        """Doc ngay ket qua tu runner_output va ghi xuong outbox ben vung."""
+        """Doc ngay ket qua tu runner_output va ghi xuong outbox ben vung (khop theo email:password)."""
         newly_confirmed: Set[str] = set()
 
         # Doc ok.txt truoc de uu tien lay dong day du Country + Payment + Orders
         ok_path = os.path.join(RUNNER_OUTPUT_DIR, "ok.txt")
-        ok_lines_by_email: Dict[str, str] = {}
+        ok_lines_by_key: Dict[str, str] = {}
         if os.path.exists(ok_path):
             try:
                 with open(ok_path, "r", encoding="utf-8", errors="replace") as f:
                     for line in f:
                         s = line.strip()
-                        em = extract_email(s)
-                        if em and len(s) > len(ok_lines_by_email.get(em, "")):
-                            ok_lines_by_email[em] = s
+                        key = extract_account_key(s)
+                        if key and len(s) > len(ok_lines_by_key.get(key, "")):
+                            ok_lines_by_key[key] = s
             except Exception as exc:
                 logger.debug("Loi doc ok.txt: %s", exc)
 
         # 1. Thu hoach tokens.jsonl (uu tien cao nhat vi chua token de doc mail)
         tokens_path = os.path.join(RUNNER_OUTPUT_DIR, "tokens.jsonl")
-        token_emails: Set[str] = set()
+        token_keys: Set[str] = set()
         ok_items: List[Dict[str, Any]] = []
         if os.path.exists(tokens_path):
             try:
@@ -360,26 +360,28 @@ class WorkerCheckService:
                             obj = json.loads(s)
                         except Exception:
                             continue
-                        em = extract_email(obj.get("account", "") or obj.get("email", ""))
-                        if not em:
+                        raw_acc = obj.get("account", "") or obj.get("email", "")
+                        key = extract_account_key(raw_acc)
+                        if not key:
                             continue
-                        token_emails.add(em)
-                        if em not in self._harvested_emails:
-                            if em in ok_lines_by_email and len(ok_lines_by_email[em]) > len(str(obj.get("account", ""))):
-                                obj["account"] = ok_lines_by_email[em]
+                        token_keys.add(key)
+                        if key not in self._harvested_emails:
+                            if key in ok_lines_by_key and len(ok_lines_by_key[key]) > len(str(obj.get("account", ""))):
+                                obj["account"] = ok_lines_by_key[key]
                             ok_items.append(obj)
-                            self._harvested_emails.add(em)
-                            newly_confirmed.add(em)
+                            self._harvested_emails.add(key)
+                            newly_confirmed.add(key)
             except Exception as exc:
                 logger.debug("Loi doc tokens.jsonl: %s", exc)
 
         # 2. Thu hoach cac dong ok.txt chua co trong tokens.jsonl
-        for em, s in ok_lines_by_email.items():
-            if em in self._harvested_emails or em in token_emails:
+        for key, s in ok_lines_by_key.items():
+            if key in self._harvested_emails or key in token_keys:
                 continue
+            em = extract_email(s) or key
             ok_items.append({"account": s, "email": em})
-            self._harvested_emails.add(em)
-            newly_confirmed.add(em)
+            self._harvested_emails.add(key)
+            newly_confirmed.add(key)
 
         added_ok = 0
         if ok_items:
@@ -397,12 +399,13 @@ class WorkerCheckService:
                 with open(fpath, "r", encoding="utf-8", errors="replace") as f:
                     for line in f:
                         s = line.strip()
+                        key = extract_account_key(s)
                         em = extract_email(s)
-                        if not em or em in self._harvested_emails:
+                        if not key or key in self._harvested_emails:
                             continue
-                        non_ok_records.append({"email": em, "category": category, "line": s})
-                        self._harvested_emails.add(em)
-                        newly_confirmed.add(em)
+                        non_ok_records.append({"email": em or key, "category": category, "line": s})
+                        self._harvested_emails.add(key)
+                        newly_confirmed.add(key)
             except Exception as exc:
                 logger.debug("Loi doc %s: %s", fname, exc)
 
@@ -494,7 +497,7 @@ class WorkerCheckService:
             # Xoa pending cuc bo khi nhan lenh /stop de docker_manager thu hoi va chia sang node khac
             remaining = self.outbox.load_pending_accounts()
             if remaining:
-                self.outbox.remove_pending_emails({extract_email(a) or "" for a in remaining})
+                self.outbox.remove_pending_emails({extract_account_key(a) or "" for a in remaining})
         if self._rotator is not None:
             try:
                 self._rotator.stop()

@@ -303,15 +303,16 @@ class MailFilter:
                     data_rac_lines.append(f"{email}:{password}")
                     continue
 
-                if email in batch_seen:
+                dedup_key = f"{email.lower()}:{password}"
+                if dedup_key in batch_seen:
                     total_duplicate += 1
                     continue
 
-                batch_seen.add(email)
+                batch_seen.add(dedup_key)
                 total_valid += 1
 
                 # Chi trich xuat dung chuan email:password de check, loai bo toan bo du thua
-                clean_entry = f"{email}:{password}"
+                clean_entry = dedup_key
                 group_key = folder_name if folder_name in TARGET_MAIL_GROUPS else "hotmail"
 
                 if group_key not in domain_groups:

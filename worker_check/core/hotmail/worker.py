@@ -3,6 +3,7 @@ import os
 import queue
 import random
 import re
+import time
 import urllib.parse
 
 import requests
@@ -281,9 +282,15 @@ def authenticate_with_retry(
     total_attempts = len(base_attempts)
     max_help_us_retries = 3
     help_us_retries = 0
+    max_network_retries = max(total_attempts, 4)
+    network_retries = 0
     idx = 0
 
-    while idx < total_attempts or (proxy_enabled and last_status == LOGIN_HELP_US and help_us_retries < max_help_us_retries):
+    while (
+        idx < total_attempts
+        or (proxy_enabled and last_status == LOGIN_HELP_US and help_us_retries < max_help_us_retries)
+        or (proxy_enabled and _is_retryable_network_error(last_message) and last_status not in non_retry_statuses and network_retries < max_network_retries)
+    ):
         proxy = base_attempts[idx] if idx < total_attempts else base_attempts[idx % total_attempts]
         session = requests.Session()
         configure_requests_session(session)
@@ -343,10 +350,13 @@ def authenticate_with_retry(
             and status not in non_retry_statuses
             and status != LOGIN_HELP_US
             and _is_retryable_network_error(message)
-            and (idx + 1) < total_attempts
+            and network_retries < max_network_retries
         )
         if not should_retry:
             break
+        network_retries += 1
+        _rotate_local_proxy_ip(proxy)
+        time.sleep(0.8)
         idx += 1
 
     return final_session, last_status, last_message, last_tokens, last_proxy

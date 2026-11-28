@@ -121,7 +121,7 @@ class ProxyCore:
                         ssl=ssl_ctx,
                         server_hostname=cur_host if cur_tls else None,
                     ),
-                    timeout=12.0,
+                    timeout=6.0,
                 )
 
                 creds = base64.b64encode(f"{cur_user}:{cur_pass}".encode()).decode()
@@ -135,7 +135,7 @@ class ProxyCore:
                 up_writer.write(connect_req)
                 await up_writer.drain()
 
-                status_line = await asyncio.wait_for(up_reader.readline(), timeout=12.0)
+                status_line = await asyncio.wait_for(up_reader.readline(), timeout=6.0)
                 if not status_line:
                     raise Exception("NordVPN proxy dong ket noi")
 
@@ -268,6 +268,7 @@ class ProxyCore:
             try:
                 up_reader, up_writer = await self._connect_upstream(dest_host, dest_port)
             except Exception as exc:
+                logger.warning("Port %d tra ve 502 Bad Gateway (%s:%s -> %s): %s", self.listen_port, dest_host, dest_port, self.nord_host, exc)
                 msg = f"Proxy Error: {exc}".encode("utf-8", errors="replace")
                 writer.write(
                     f"HTTP/1.1 502 Bad Gateway\r\nContent-Length: {len(msg)}\r\n\r\n".encode("latin-1") + msg

@@ -33,6 +33,22 @@ def extract_email(raw: str) -> str:
     return m.group(1).lower() if m else ""
 
 
+def extract_account_key(raw: str) -> str:
+    """Trich xuat khoa duy nhat email:password (bo qua phan mo ta sau ' | ')."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    head = text.split(" | ", 1)[0].strip()
+    for sep in (":", "|", "\t"):
+        if sep in head:
+            left, right = head.split(sep, 1)
+            m = _EMAIL_RE.search(left.strip())
+            pwd = right.strip()
+            if m and pwd:
+                return f"{m.group(1).lower()}:{pwd}"
+    return extract_email(head)
+
+
 def _fsync_file(f) -> None:
     try:
         os.fsync(f.fileno())
@@ -73,9 +89,11 @@ class DockerManagerLedger:
 
         if os.path.exists(self.outbox_file):
             for row in self._read_jsonl(self.outbox_file):
-                em = str(row.get("email", "")).lower()
-                if em:
-                    self._outbox_emails.add(em)
+                key = str(row.get("account_key", "") or "").strip()
+                if not key:
+                    key = extract_account_key(row.get("line") or row.get("account") or row.get("email") or "")
+                if key:
+                    self._outbox_emails.add(key)
 
     def _save_ledger(self) -> None:
         try:
@@ -86,17 +104,26 @@ class DockerManagerLedger:
         except Exception as exc:
             logger.error("Loi ghi job_ledger.json: %s", exc)
 
+    def _resolve_entry_key(self, raw_acc: str, email_fallback: str = "") -> str:
+        k = extract_account_key(raw_acc)
+        if k and k in self.entries:
+            return k
+        em = (email_fallback or extract_email(raw_acc)).strip().lower()
+        if em and em in self.entries:
+            return em
+        return k or em
+
     def enqueue_accounts(self, accounts: List[str]) -> int:
         added = 0
         with self._lock:
             for acc in accounts:
                 clean = str(acc).strip()
-                em = extract_email(clean)
-                if not em:
+                key = extract_account_key(clean)
+                if not key:
                     continue
-                if em in self.entries:
+                if key in self.entries:
                     continue
-                self.entries[em] = {
+                self.entries[key] = {
                     "account": clean,
                     "status": "pending",
                     "worker": "",
@@ -115,11 +142,11 @@ class DockerManagerLedger:
         now = time.time()
         with self._lock:
             for acc in accounts:
-                em = extract_email(acc)
-                if em in self.entries and self.entries[em].get("status") != "done":
-                    self.entries[em]["status"] = "dispatched"
-                    self.entries[em]["worker"] = worker_url
-                    self.entries[em]["dispatched_at"] = now
+                key = self._resolve_entry_key(acc)
+                if key in self.entries and self.entries[key].get("status") != "done":
+                    self.entries[key]["status"] = "dispatched"
+                    self.entries[key]["worker"] = worker_url
+                    self.entries[key]["dispatched_at"] = now
             self._save_ledger()
 
     def reclaim_from_worker(self, worker_url: str) -> int:
@@ -145,24 +172,27 @@ class DockerManagerLedger:
                 for item in items:
                     src_id = str(item.get("id", "")).strip()
                     em = str(item.get("email", "")).strip().lower()
+                    raw_acc = str(item.get("line") or item.get("account") or em).strip()
+                    acct_key = self._resolve_entry_key(raw_acc, em)
                     cat = str(item.get("category", "")).strip().lower()
                     if src_id:
                         ack_ids.append(src_id)
                     if result_type == "non_ok" and cat == "stop":
                         # Tai khoan bi dung giua chung khong duoc danh dau xong, tra ve pending de check lai
-                        if em in self.entries and self.entries[em].get("status") != "done":
-                            self.entries[em]["status"] = "pending"
-                            self.entries[em]["worker"] = ""
-                            self.entries[em]["dispatched_at"] = 0.0
+                        if acct_key in self.entries and self.entries[acct_key].get("status") != "done":
+                            self.entries[acct_key]["status"] = "pending"
+                            self.entries[acct_key]["worker"] = ""
+                            self.entries[acct_key]["dispatched_at"] = 0.0
                         continue
-                    if em and em not in self._outbox_emails:
+                    if acct_key and acct_key not in self._outbox_emails:
                         row = dict(item)
                         row["id"] = str(uuid.uuid4())
+                        row["account_key"] = acct_key
                         row["result_type"] = result_type
                         f.write(json.dumps(row, ensure_ascii=False) + "\n")
-                        self._outbox_emails.add(em)
-                    if em in self.entries:
-                        self.entries[em]["status"] = "done"
+                        self._outbox_emails.add(acct_key)
+                    if acct_key in self.entries:
+                        self.entries[acct_key]["status"] = "done"
                 f.flush()
                 _fsync_file(f)
             self._save_ledger()
@@ -179,20 +209,27 @@ class DockerManagerLedger:
         with self._lock:
             rows = self._read_jsonl(self.outbox_file)
             kept: List[Dict[str, Any]] = []
-            acked_emails: Set[str] = set()
+            acked_keys: Set[str] = set()
             for r in rows:
+                k = str(r.get("account_key", "") or "").strip() or extract_account_key(
+                    r.get("line") or r.get("account") or r.get("email") or ""
+                )
                 if r.get("id") in ids:
-                    em = str(r.get("email", "")).lower()
-                    if em:
-                        acked_emails.add(em)
+                    if k:
+                        acked_keys.add(k)
                 else:
                     kept.append(r)
             removed = len(rows) - len(kept)
             if removed > 0:
                 self._write_jsonl(self.outbox_file, kept)
-                self._outbox_emails = {str(r.get("email", "")).lower() for r in kept if r.get("email")}
-                for em in acked_emails:
-                    self.entries.pop(em, None)
+                self._outbox_emails = {
+                    str(r.get("account_key", "") or "").strip()
+                    or extract_account_key(r.get("line") or r.get("account") or r.get("email") or "")
+                    for r in kept
+                    if r.get("account_key") or r.get("email") or r.get("account")
+                }
+                for k in acked_keys:
+                    self.entries.pop(k, None)
                 self._save_ledger()
             return removed
 
