@@ -42,38 +42,20 @@ LOGIN_ACCOUNT_LOCKED = "AccountLocked"
 LOGIN_NOT_ACCESS_TOKEN = "NotAccessToken"
 LOGIN_ERROR = "Error"
 
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-)
+# Giu User-Agent Thunderbird de login.microsoftonline.com redirect thang sang post.srf thay vi tra ve trang JS Redirecting
+USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Thunderbird/128.2.3"
 TOKEN_URL = f"https://login.microsoftonline.com/{TENANT}/oauth2/v2.0/token"
 
+# Gia lap TLS/HTTP2 Mozilla Firefox tuong thich voi Thunderbird (khong gui Chrome sec-ch-ua mau thuan)
 _BROWSER_PROFILES = (
     {
-        "impersonate": "chrome131",
-        "user_agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        ),
-        "sec_ch_ua": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+        "impersonate": "firefox135",
+        "user_agent": USER_AGENT,
         "accept_language": "en-US,en;q=0.9",
     },
     {
-        "impersonate": "chrome124",
-        "user_agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-        ),
-        "sec_ch_ua": '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
-        "accept_language": "en-US,en;q=0.9",
-    },
-    {
-        "impersonate": "chrome136",
-        "user_agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
-        ),
-        "sec_ch_ua": '"Chromium";v="136", "Google Chrome";v="136", "Not.A/Brand";v="99"',
+        "impersonate": "firefox133",
+        "user_agent": USER_AGENT,
         "accept_language": "en-US,en;q=0.8",
     },
 )
@@ -237,18 +219,9 @@ def _create_ms_headers(
         }
     elif mode == "form":
         headers = {
-            "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+            "accept": "*/*",
             "accept-language": prof["accept_language"],
-            "cache-control": "max-age=0",
             "content-type": "application/x-www-form-urlencoded",
-            "sec-ch-ua": prof["sec_ch_ua"],
-            "sec-ch-ua-mobile": "?0",
-            "sec-ch-ua-platform": '"Windows"',
-            "sec-fetch-dest": "document",
-            "sec-fetch-mode": "navigate",
-            "sec-fetch-site": "same-origin",
-            "sec-fetch-user": "?1",
-            "upgrade-insecure-requests": "1",
             "user-agent": prof["user_agent"],
         }
         if origin:
@@ -257,16 +230,8 @@ def _create_ms_headers(
             headers["referer"] = referer
     else:
         headers = {
-            "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+            "accept": "*/*",
             "accept-language": prof["accept_language"],
-            "sec-ch-ua": prof["sec_ch_ua"],
-            "sec-ch-ua-mobile": "?0",
-            "sec-ch-ua-platform": '"Windows"',
-            "sec-fetch-dest": "document",
-            "sec-fetch-mode": "navigate",
-            "sec-fetch-site": "same-origin" if referer else "none",
-            "sec-fetch-user": "?1",
-            "upgrade-insecure-requests": "1",
             "user-agent": prof["user_agent"],
         }
         if referer:
@@ -277,10 +242,10 @@ def _create_ms_headers(
 
 
 def _create_login_session(proxy_config: dict[str, str] | None, profile: dict[str, str]):
-    """Tao session TLS giong trinh duyet Chrome (curl_cffi) de giam bi Microsoft chan 429/TooManyRequests."""
+    """Tao session TLS Firefox/Gecko (curl_cffi) dong bo voi User-Agent Thunderbird."""
     session = None
     if _cf_requests is not None:
-        for imp in (profile.get("impersonate", "chrome"), "chrome"):
+        for imp in (profile.get("impersonate", "firefox135"), "firefox"):
             try:
                 session = _cf_requests.Session(impersonate=imp)
                 session.trust_env = False
