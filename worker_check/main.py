@@ -145,6 +145,8 @@ class WorkerCheckService:
                 timeout_seconds=int(cfg.get("timeout_seconds", 15)),
                 worker_service_urls=cfg.get("worker_service_urls") or self.worker_service_urls,
                 docker_manager_urls=cfg.get("docker_manager_urls") or self.docker_manager_urls,
+                nord_username=str(cfg.get("nord_username", "")),
+                nord_password=str(cfg.get("nord_password", "")),
             )
         except Exception as exc:
             logger.error("Loi resume pending accounts: %s", exc)
@@ -180,12 +182,15 @@ class WorkerCheckService:
         worker_service_urls: Optional[List[str]] = None,
         docker_manager_url: Optional[str] = None,
         docker_manager_urls: Optional[List[str]] = None,
+        nord_username: str = "",
+        nord_password: str = "",
     ) -> Dict[str, Any]:
         clean_accounts = [str(a).strip() for a in accounts if str(a).strip()]
         if not clean_accounts:
             raise ValueError("Danh sach tai khoan rong.")
 
-        clean_proxies = [str(p).strip() for p in (proxies or []) if str(p).strip()]
+        clean_nord_user = str(nord_username or "").strip()
+        clean_nord_pass = str(nord_password or "").strip()
         if worker_service_urls:
             self.worker_service_urls = [
                 str(u).strip().rstrip("/") for u in worker_service_urls if str(u).strip()
@@ -205,12 +210,13 @@ class WorkerCheckService:
             safe_procs = FIXED_PROCESS_COUNT
             threads_per_proc = FIXED_THREADS_PER_PROCESS
             self.outbox.save_run_config({
-                "proxies": clean_proxies,
                 "use_proxy": bool(use_proxy),
                 "thread_count": FIXED_REPORTED_THREADS,
                 "timeout_seconds": max(5, int(timeout_seconds)),
                 "worker_service_urls": self.worker_service_urls,
                 "docker_manager_urls": self.docker_manager_urls,
+                "nord_username": clean_nord_user,
+                "nord_password": clean_nord_pass,
             })
 
             if self._state == "running":
@@ -233,13 +239,14 @@ class WorkerCheckService:
                     f.write("\n".join(pending_all) + "\n")
 
                 if use_proxy:
-                    # Khởi tạo đúng 5 cổng proxy theo cấu hình VPNToProxy và xoay IP liên tục
+                    # Chi dung NordVPN US theo tai khoan cau hinh tu Manager/vpn_config.json
                     self._rotator = VPNToProxyManager(
                         config_path=VPN_CONFIG_FILE,
                         proxy_count=FIXED_REPORTED_THREADS,
-                        upstream_proxies=clean_proxies,
+                        nord_username=clean_nord_user,
+                        nord_password=clean_nord_pass,
                     )
-                    effective_proxies = self._rotator.start() or list(self._rotator.proxies)
+                    effective_proxies = self._rotator.start()
                 else:
                     self._rotator = None
                     effective_proxies = []
@@ -532,6 +539,8 @@ class WorkerCheckHandler(BaseHTTPRequestHandler):
                     worker_service_urls=body.get("worker_service_urls"),
                     docker_manager_url=body.get("docker_manager_url"),
                     docker_manager_urls=body.get("docker_manager_urls"),
+                    nord_username=str(body.get("nord_username", "")),
+                    nord_password=str(body.get("nord_password", "")),
                 )
                 self._send_json(HTTPStatus.OK, res)
             except Exception as exc:

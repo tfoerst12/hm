@@ -1,9 +1,8 @@
 """
-Module VPNToProxy tich hop cho worker_check:
-- Su dung cau hinh chuan cua VPNToProxy (vpn_config.json).
+Module VPNToProxy tich hop cho worker_check (chi su dung NordVPN US):
+- Su dung cau hinh chuan cua VPNToProxy (vpn_config.json) hoac thong tin NordVPN tu Manager.
 - Tao dung 5 cong proxy local (8001..8005) tuong ung voi 5 luong check.
-- Tu dong lay pool IP tu NordVPN (neu co credentials) hoac Proxy HTTP cong cong (auto),
-  va xoay vong doi IP lien tuc moi 12 giay hoac ngay khi gap loi de 1 IP khong check qua nhieu acc.
+- Chi lay node NordVPN US va xoay vong doi IP lien tuc moi 12 giay hoac ngay khi gap loi / HelpUs.
 """
 
 from __future__ import annotations
@@ -12,32 +11,27 @@ import base64
 import json
 import logging
 import os
-import re
 import ssl
 import threading
-import time
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("VPNToProxy")
 
 NORD_API_BASE = "https://api.nordvpn.com/v1"
-GEONODE_HTTP_API = "https://proxylist.geonode.com/api/proxy-list?limit=150&page=1&protocols=http&country={country}&sort_by=lastChecked&sort_type=desc"
-PROXYSCRAPE_HTTP_API = "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=5000&country={country}&ssl=all&anonymity=all"
 
 
 def load_vpn_config(config_path: str) -> Dict[str, Any]:
     default_cfg = {
-        "provider": "auto",
+        "provider": "nord",
         "listen_host": "127.0.0.1",
         "nord_username": "",
         "nord_password": "",
         "nord_base_port": 8001,
         "nord_proxy_count": 5,
         "nord_default_country": "US",
-        "free_default_country": "US",
         "rotate_interval_seconds": 12,
-        "allow_direct_fallback": True,
+        "allow_direct_fallback": False,
     }
     if os.path.exists(config_path):
         try:
@@ -47,7 +41,6 @@ def load_vpn_config(config_path: str) -> Dict[str, Any]:
                     default_cfg.update(data)
         except Exception as exc:
             logger.warning("Loi doc %s: %s", config_path, exc)
-    # Cho phep ghi de qua env neu muon, nhung khong bat buoc
     if os.environ.get("NORD_USERNAME"):
         default_cfg["nord_username"] = os.environ["NORD_USERNAME"].strip()
     if os.environ.get("NORD_PASSWORD"):
@@ -55,33 +48,16 @@ def load_vpn_config(config_path: str) -> Dict[str, Any]:
     return default_cfg
 
 
-def _parse_proxy_line(line: str) -> Optional[Dict[str, Any]]:
-    raw = re.sub(r"^https?://", "", str(line or "").strip())
-    if not raw:
-        return None
-    if "@" in raw:
-        auth, host_p = raw.split("@", 1)
-        u, p = (auth.split(":", 1) + [""])[:2]
-        hp = host_p.split(":")
-        if len(hp) == 2 and hp[1].isdigit():
-            return {"host": hp[0], "port": int(hp[1]), "user": u, "pass": p, "ip": hp[0]}
-    parts = raw.split(":")
-    if len(parts) == 4 and parts[1].isdigit():
-        return {"host": parts[0], "port": int(parts[1]), "user": parts[2], "pass": parts[3], "ip": parts[0]}
-    if len(parts) == 2 and parts[1].isdigit():
-        return {"host": parts[0], "port": int(parts[1]), "user": "", "pass": "", "ip": parts[0]}
-    return None
-
-
-def fetch_nord_servers(count: int = 25, country_code: str = "") -> List[Dict[str, Any]]:
-    """Lay danh sach server NordVPN proxy (moi server mot IP khac nhau)."""
+def fetch_nord_servers(count: int = 30, country_code: str = "US") -> List[Dict[str, Any]]:
+    """Lay danh sach server NordVPN SSL Proxy theo quoc gia (mac dinh US)."""
+    target_cc = (country_code or "US").strip().upper()
     url = f"{NORD_API_BASE}/servers/recommendations?limit={max(count * 2, 30)}"
-    if country_code:
+    if target_cc:
         try:
             req_c = urllib.request.Request(f"{NORD_API_BASE}/servers/countries", headers={"User-Agent": "Mozilla/5.0"})
             with urllib.request.urlopen(req_c, timeout=8) as r:
                 for c in json.loads(r.read().decode("utf-8")):
-                    if c.get("code", "").upper() == country_code.strip().upper():
+                    if c.get("code", "").upper() == target_cc:
                         url += f"&filters[country_id]={c['id']}"
                         break
         except Exception:
@@ -115,56 +91,20 @@ def fetch_nord_servers(count: int = 25, country_code: str = "") -> List[Dict[str
             proxy_host = f"{left}.proxy.{right}"
         if proxy_host:
             seen_ips.add(ip)
-            out.append({"host": proxy_host, "port": 89, "ip": ip})
+            out.append({"host": proxy_host, "port": 89, "ip": ip, "country": target_cc})
             if len(out) >= count:
                 break
     return out
 
 
-def fetch_free_http_proxies(limit: int = 60, country_code: str = "US") -> List[Dict[str, Any]]:
-    """Lay nguon HTTP proxy mien phi chi theo ma quoc gia (mac dinh US) tu Geonode + ProxyScrape."""
-    target_cc = (country_code or "US").strip().upper()
-    nodes: List[Dict[str, Any]] = []
-    seen = set()
-    geonode_url = GEONODE_HTTP_API.format(country=target_cc)
-    proxyscrape_url = PROXYSCRAPE_HTTP_API.format(country=target_cc)
-    for api_url, parser_type in ((geonode_url, "json"), (proxyscrape_url, "text")):
-        try:
-            req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                raw = resp.read().decode("utf-8", errors="ignore")
-                if parser_type == "json":
-                    for it in json.loads(raw).get("data", []):
-                        item_cc = str(it.get("country") or "").strip().upper()
-                        if target_cc and item_cc != target_cc:
-                            continue
-                        h, p = it.get("ip"), it.get("port")
-                        if h and p and f"{h}:{p}" not in seen:
-                            seen.add(f"{h}:{p}")
-                            nodes.append({"host": str(h), "port": int(p), "user": "", "pass": "", "ip": str(h), "country": item_cc or target_cc})
-                else:
-                    for ln in raw.splitlines():
-                        ln = ln.strip()
-                        if ":" in ln and ln not in seen:
-                            h, p = ln.split(":", 1)
-                            if p.isdigit():
-                                seen.add(ln)
-                                nodes.append({"host": h, "port": int(p), "user": "", "pass": "", "ip": h, "country": target_cc})
-        except Exception:
-            pass
-        if len(nodes) >= limit:
-            break
-    return nodes[:limit]
-
-
 class ProxyCore:
-    """Bo chuyen tiep HTTP CONNECT / HTTP toi VPN upstream hoac direct fallback."""
+    """Bo chuyen tiep HTTP CONNECT / HTTP qua NordVPN SSL upstream."""
 
     def __init__(
         self,
         listen_host: str,
         listen_port: int,
-        allow_direct_fallback: bool = True,
+        allow_direct_fallback: bool = False,
         on_failure=None,
     ):
         self.listen_host = listen_host
@@ -200,39 +140,41 @@ class ProxyCore:
                 pass
 
     async def _connect_upstream(self, dest_host: str, dest_port: int) -> Tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-        if self.upstream_host and self.upstream_port:
-            use_ssl = (self.upstream_port in (89, 443)) or ("nordvpn.com" in self.upstream_host)
-            ssl_ctx = ssl.create_default_context() if use_ssl else None
-            r, w = await asyncio.wait_for(
-                asyncio.open_connection(
-                    self.upstream_host,
-                    self.upstream_port,
-                    ssl=ssl_ctx,
-                    server_hostname=self.upstream_host if use_ssl else None,
-                ),
-                timeout=6.0,
-            )
-            auth_h = ""
-            if self.up_user and self.up_pass:
-                b64 = base64.b64encode(f"{self.up_user}:{self.up_pass}".encode()).decode()
-                auth_h = f"Proxy-Authorization: Basic {b64}\r\n"
-            req = (
-                f"CONNECT {dest_host}:{dest_port} HTTP/1.1\r\n"
-                f"Host: {dest_host}:{dest_port}\r\n{auth_h}"
-                f"User-Agent: Mozilla/5.0\r\nProxy-Connection: Keep-Alive\r\n\r\n"
-            )
-            w.write(req.encode())
-            await w.drain()
-            resp_line = await asyncio.wait_for(r.readline(), timeout=6.0)
-            if b"200" not in resp_line:
-                w.close()
-                raise ConnectionError(f"Upstream rejected: {resp_line.decode(errors='ignore').strip()}")
-            while True:
-                line = await r.readline()
-                if not line or line in (b"\r\n", b"\n"):
-                    break
-            return r, w
-        return await asyncio.wait_for(asyncio.open_connection(dest_host, dest_port), timeout=8.0)
+        if not (self.upstream_host and self.upstream_port):
+            if self.allow_direct_fallback:
+                return await asyncio.wait_for(asyncio.open_connection(dest_host, dest_port), timeout=8.0)
+            raise ConnectionError("Khong co node NordVPN upstream")
+
+        ssl_ctx = ssl.create_default_context()
+        r, w = await asyncio.wait_for(
+            asyncio.open_connection(
+                self.upstream_host,
+                self.upstream_port,
+                ssl=ssl_ctx,
+                server_hostname=self.upstream_host,
+            ),
+            timeout=8.0,
+        )
+        auth_h = ""
+        if self.up_user and self.up_pass:
+            b64 = base64.b64encode(f"{self.up_user}:{self.up_pass}".encode()).decode()
+            auth_h = f"Proxy-Authorization: Basic {b64}\r\n"
+        req = (
+            f"CONNECT {dest_host}:{dest_port} HTTP/1.1\r\n"
+            f"Host: {dest_host}:{dest_port}\r\n{auth_h}"
+            f"User-Agent: Mozilla/5.0\r\nProxy-Connection: Keep-Alive\r\n\r\n"
+        )
+        w.write(req.encode())
+        await w.drain()
+        resp_line = await asyncio.wait_for(r.readline(), timeout=8.0)
+        if b"200" not in resp_line:
+            w.close()
+            raise ConnectionError(f"NordVPN upstream rejected: {resp_line.decode(errors='ignore').strip()}")
+        while True:
+            line = await r.readline()
+            if not line or line in (b"\r\n", b"\n"):
+                break
+        return r, w
 
     async def _handle_client(self, cr: asyncio.StreamReader, cw: asyncio.StreamWriter) -> None:
         ur = uw = None
@@ -310,32 +252,27 @@ class ProxyCore:
 
 class VPNToProxyManager:
     """
-    Quan ly dung N cong proxy (mac dinh 5 cong theo 5 luong) su dung cau hinh VPNToProxy.
-    Tu dong xoay IP lien tuc moi N giay de moi IP chi check it tai khoan, tranh bi limit.
+    Quan ly dung 5 cong proxy NordVPN US (8001..8005) theo cau hinh tu Manager/vpn_config.json.
+    Tu dong xoay IP NordVPN lien tuc moi N giay va khi gap loi / HelpUs.
     """
 
     def __init__(
         self,
         config_path: str,
         proxy_count: int = 5,
+        nord_username: str = "",
+        nord_password: str = "",
         upstream_proxies: Optional[List[str]] = None,
     ):
         self.cfg = load_vpn_config(config_path)
         self.base_port = int(self.cfg.get("nord_base_port", 8001))
         self.proxy_count = max(1, int(proxy_count or self.cfg.get("nord_proxy_count", 5)))
         self.listen_host = str(self.cfg.get("listen_host", "127.0.0.1"))
-        self.nord_user = str(self.cfg.get("nord_username", "")).strip()
-        self.nord_pass = str(self.cfg.get("nord_password", "")).strip()
+        self.nord_user = str(nord_username or self.cfg.get("nord_username", "")).strip()
+        self.nord_pass = str(nord_password or self.cfg.get("nord_password", "")).strip()
         self.nord_country = str(self.cfg.get("nord_default_country", "US") or "US").strip().upper()
-        self.free_country = str(self.cfg.get("free_default_country", "US") or "US").strip().upper()
         self.rotate_interval = max(5, int(self.cfg.get("rotate_interval_seconds", 12)))
-        self.allow_direct_fallback = bool(self.cfg.get("allow_direct_fallback", True))
-
-        self.custom_upstreams: List[Dict[str, Any]] = []
-        for ln in (upstream_proxies or []):
-            parsed = _parse_proxy_line(ln)
-            if parsed:
-                self.custom_upstreams.append(parsed)
+        self.allow_direct_fallback = bool(self.cfg.get("allow_direct_fallback", False))
 
         self.pool: List[Dict[str, Any]] = []
         self._pool_idx = 0
@@ -350,20 +287,14 @@ class VPNToProxyManager:
         ]
 
     def _refresh_pool(self) -> None:
-        if self.nord_user and self.nord_pass:
-            nodes = fetch_nord_servers(count=max(25, self.proxy_count * 4), country_code=self.nord_country)
-            for n in nodes:
-                n["user"] = self.nord_user
-                n["pass"] = self.nord_pass
-            if nodes:
-                self.pool = nodes
-                return
-        if self.custom_upstreams:
-            self.pool = list(self.custom_upstreams)
+        if not (self.nord_user and self.nord_pass):
+            self.pool = []
             return
-        nodes = fetch_free_http_proxies(limit=60, country_code=self.free_country)
-        if nodes:
-            self.pool = nodes
+        nodes = fetch_nord_servers(count=max(30, self.proxy_count * 5), country_code=self.nord_country)
+        for n in nodes:
+            n["user"] = self.nord_user
+            n["pass"] = self.nord_pass
+        self.pool = nodes
 
     def _next_upstream(self) -> Optional[Dict[str, Any]]:
         with self._lock:
@@ -382,7 +313,7 @@ class VPNToProxyManager:
             if c.listen_port == port:
                 if node:
                     c.update_upstream(node["host"], node["port"], node.get("user", ""), node.get("pass", ""))
-                    logger.info("Da doi IP moi cho cong %d -> %s", port, node.get("ip") or node["host"])
+                    logger.info("Doi IP NordVPN cong %d -> %s", port, node.get("ip") or node["host"])
                 else:
                     c.update_upstream(None, None)
                 break
@@ -400,15 +331,26 @@ class VPNToProxyManager:
             else:
                 c.update_upstream(None, None)
         if assigned_ips:
-            logger.info("Da xoay IP moi cho %d proxy (%d..%d): %s",
-                        len(self._cores), self.base_port, self.base_port + self.proxy_count - 1,
-                        ", ".join(assigned_ips[:5]))
+            logger.info(
+                "Da xoay IP NordVPN US cho %d proxy (%d..%d): %s",
+                len(self._cores),
+                self.base_port,
+                self.base_port + self.proxy_count - 1,
+                ", ".join(assigned_ips[:5]),
+            )
 
     def start(self) -> List[str]:
         if self._thread and self._thread.is_alive():
             return list(self.proxies)
+        if not (self.nord_user and self.nord_pass):
+            logger.warning("Chua cau hinh nord_username/nord_password, khong khoi dong proxy NordVPN.")
+            return []
         self._stop_event.clear()
         self._refresh_pool()
+        if not self.pool:
+            logger.warning("Khong lay duoc danh sach server NordVPN US.")
+            return []
+
         ready = threading.Event()
 
         def _run() -> None:
@@ -444,10 +386,14 @@ class VPNToProxyManager:
         self._thread.start()
         ready.wait(timeout=10.0)
 
-        # Luong doi IP lien tuc moi rotate_interval giay
         threading.Thread(target=self._rotation_loop, daemon=True, name="VPNToProxyRotator").start()
-        logger.info("Da khoi dong %d cong proxy VPNToProxy (%d..%d), chu ky doi IP %ds",
-                    self.proxy_count, self.base_port, self.base_port + self.proxy_count - 1, self.rotate_interval)
+        logger.info(
+            "Da khoi dong %d cong proxy NordVPN US (%d..%d), chu ky doi IP %ds",
+            self.proxy_count,
+            self.base_port,
+            self.base_port + self.proxy_count - 1,
+            self.rotate_interval,
+        )
         return list(self.proxies)
 
     def _rotation_loop(self) -> None:

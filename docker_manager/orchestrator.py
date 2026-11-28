@@ -62,6 +62,8 @@ class DockerManagerOrchestrator:
         self.thread_count = 5
         self.timeout_seconds = 15
         self.use_proxy = True
+        self.nord_username: str = os.environ.get("NORD_USERNAME", "").strip()
+        self.nord_password: str = os.environ.get("NORD_PASSWORD", "").strip()
 
         self._lock = threading.RLock()
         self._local = threading.local()
@@ -119,6 +121,11 @@ class DockerManagerOrchestrator:
                 if u not in clean:
                     del self.service_nodes[u]
 
+    def set_nord_credentials(self, username: str, password: str) -> None:
+        with self._lock:
+            self.nord_username = str(username or "").strip()
+            self.nord_password = str(password or "").strip()
+
     def submit_from_client(
         self,
         accounts: List[str],
@@ -126,6 +133,8 @@ class DockerManagerOrchestrator:
         use_proxy: Optional[bool] = None,
         thread_count: Optional[int] = None,
         batch_size: Optional[int] = None,
+        nord_username: Optional[str] = None,
+        nord_password: Optional[str] = None,
     ) -> int:
         if proxies is not None:
             self.proxies = [str(p).strip() for p in proxies if str(p).strip()]
@@ -135,6 +144,11 @@ class DockerManagerOrchestrator:
             self.thread_count = max(1, int(thread_count))
         if batch_size is not None:
             self.batch_size = max(1, int(batch_size))
+        if nord_username is not None or nord_password is not None:
+            self.set_nord_credentials(
+                nord_username if nord_username is not None else self.nord_username,
+                nord_password if nord_password is not None else self.nord_password,
+            )
         return self.ledger.enqueue_accounts(accounts)
 
     def _ping_node(self, node: WorkerNodeState, timeout: float = 15.0, is_service: bool = False) -> bool:
@@ -259,12 +273,14 @@ class DockerManagerOrchestrator:
             node, batch = pair
             payload = {
                 "accounts": batch,
-                "proxies": self.proxies,
+                "proxies": [],
                 "use_proxy": self.use_proxy,
                 "thread_count": self.thread_count,
                 "timeout_seconds": self.timeout_seconds,
                 "worker_service_urls": svc_urls,
                 "docker_manager_url": self.public_url,
+                "nord_username": self.nord_username,
+                "nord_password": self.nord_password,
             }
             try:
                 resp = self._get_session().post(f"{node.url}/start", json=payload, timeout=20.0)

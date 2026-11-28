@@ -65,6 +65,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "thread_count": 5,
     "timeout_seconds": 15,
     "use_proxy": True,
+    "nord_username": "",
+    "nord_password": "",
     "autostart": False,
 }
 

@@ -71,6 +71,8 @@ class ManagerApp:
             thread_count=int(self.settings.get("thread_count", 5)),
             timeout_seconds=int(self.settings.get("timeout_seconds", 15)),
             use_proxy=bool(self.settings.get("use_proxy", True)),
+            nord_username=str(self.settings.get("nord_username", "")),
+            nord_password=str(self.settings.get("nord_password", "")),
         )
         self.orchestrator.on_all_done_callback = self._on_all_done
 
@@ -156,8 +158,11 @@ class ManagerApp:
         self.orchestrator.batch_size = int(cfg.get("batch_size_per_worker", 500))
         self.orchestrator.thread_count = int(cfg.get("thread_count", 5))
         self.orchestrator.use_proxy = bool(cfg.get("use_proxy", True))
-        self.orchestrator.proxies = cfg.get("proxies", [])
+        self.orchestrator.proxies = []
+        self.orchestrator.nord_username = str(cfg.get("nord_username", "")).strip()
+        self.orchestrator.nord_password = str(cfg.get("nord_password", "")).strip()
         self.paste_dialog.set_output_dir(cfg.get("output_dir", ""))
+        Thread(target=self.orchestrator.sync_nord_to_docker_manager, daemon=True).start()
 
     def _on_all_done(self, stats: dict) -> None:
         self.tray_icon.showMessage(

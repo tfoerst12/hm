@@ -37,9 +37,36 @@ CONFIG_DIR = os.path.join(BASE_DIR, "config")
 DATA_DIR = os.path.join(BASE_DIR, "data")
 WORKERS_FILE = os.path.join(CONFIG_DIR, "workers.json")
 SERVICES_FILE = os.path.join(CONFIG_DIR, "worker_service.json")
+NORD_FILE = os.path.join(CONFIG_DIR, "nord.json")
 
 _ORCH: Optional[DockerManagerOrchestrator] = None
 _STOP_EVENT = threading.Event()
+
+
+def _load_nord_config() -> Dict[str, str]:
+    user = os.environ.get("NORD_USERNAME", "").strip()
+    pwd = os.environ.get("NORD_PASSWORD", "").strip()
+    if os.path.exists(NORD_FILE):
+        try:
+            with open(NORD_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    user = str(data.get("nord_username", "") or user).strip()
+                    pwd = str(data.get("nord_password", "") or pwd).strip()
+        except Exception:
+            pass
+    return {"nord_username": user, "nord_password": pwd}
+
+
+def _save_nord_config(username: str, password: str) -> None:
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    with open(NORD_FILE, "w", encoding="utf-8") as f:
+        json.dump(
+            {"nord_username": str(username or "").strip(), "nord_password": str(password or "").strip()},
+            f,
+            indent=2,
+            ensure_ascii=False,
+        )
 
 
 def _load_json_list(path: str) -> List[str]:
@@ -102,6 +129,11 @@ class DockerManagerHandler(BaseHTTPRequestHandler):
                 "workers": _load_json_list(WORKERS_FILE),
                 "worker_services": _load_json_list(SERVICES_FILE),
             })
+        elif path == "/config/nord":
+            self._send_json(HTTPStatus.OK, {
+                "nord_username": orch.nord_username if orch else "",
+                "has_password": bool(orch and orch.nord_password),
+            })
         else:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
@@ -121,14 +153,29 @@ class DockerManagerHandler(BaseHTTPRequestHandler):
 
         if path == "/submit_accounts":
             accounts = body.get("accounts", [])
+            n_user = body.get("nord_username")
+            n_pass = body.get("nord_password")
+            if n_user is not None or n_pass is not None:
+                _save_nord_config(
+                    n_user if n_user is not None else orch.nord_username,
+                    n_pass if n_pass is not None else orch.nord_password,
+                )
             added = orch.submit_from_client(
                 accounts=accounts,
                 proxies=body.get("proxies"),
                 use_proxy=body.get("use_proxy"),
                 thread_count=body.get("thread_count"),
                 batch_size=body.get("batch_size"),
+                nord_username=n_user,
+                nord_password=n_pass,
             )
             self._send_json(HTTPStatus.OK, {"success": True, "queued": added, "stats": orch.ledger.get_stats()})
+        elif path == "/config/nord":
+            n_user = str(body.get("nord_username", "")).strip()
+            n_pass = str(body.get("nord_password", "")).strip()
+            _save_nord_config(n_user, n_pass)
+            orch.set_nord_credentials(n_user, n_pass)
+            self._send_json(HTTPStatus.OK, {"success": True})
         elif path == "/push_results":
             # Nhan ket qua realtime tu worker_check / worker_service va ghi ngay xuong file
             result_type = str(body.get("result_type", "classified")).strip() or "classified"
@@ -188,6 +235,9 @@ def main() -> None:
         service_urls=_load_json_list(SERVICES_FILE),
         data_dir=DATA_DIR,
     )
+    nord_cfg = _load_nord_config()
+    if nord_cfg.get("nord_username") or nord_cfg.get("nord_password"):
+        _ORCH.set_nord_credentials(nord_cfg["nord_username"], nord_cfg["nord_password"])
     threading.Thread(target=_orchestrator_loop, daemon=True).start()
 
     port = int(os.environ.get("PORT", 8080))

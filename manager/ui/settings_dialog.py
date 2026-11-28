@@ -9,12 +9,10 @@ from PyQt5.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QMessageBox,
     QPushButton,
     QSpinBox,
-    QTextEdit,
     QVBoxLayout,
 )
 
@@ -37,7 +35,7 @@ class SettingsDialog(QDialog):
 
     def _init_ui(self) -> None:
         self.setWindowTitle("Cài đặt")
-        self.resize(520, 420)
+        self.resize(480, 320)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 14, 14, 14)
@@ -55,28 +53,31 @@ class SettingsDialog(QDialog):
 
         self.spin_batch = QSpinBox()
         self.spin_batch.setRange(10, 10000)
-        form.addRow("Số tài khoản tối đa / lượt:", self.spin_batch)
+        form.addRow("Số tài khoản mỗi lượt:", self.spin_batch)
 
         self.spin_threads = QSpinBox()
         self.spin_threads.setRange(1, 50)
-        form.addRow("Số luồng / worker:", self.spin_threads)
+        form.addRow("Số luồng mỗi worker:", self.spin_threads)
 
         self.spin_wake = QSpinBox()
         self.spin_wake.setRange(5, 300)
-        form.addRow("Chu kỳ đánh thức khi có việc:", self.spin_wake)
+        form.addRow("Chu kỳ đánh thức:", self.spin_wake)
 
-        self.chk_proxy = QCheckBox("Bật xoay VPN / Proxy trên Worker")
+        self.txt_nord_user = QLineEdit()
+        self.txt_nord_user.setPlaceholderText("NordVPN Service Username")
+        form.addRow("NordVPN Username:", self.txt_nord_user)
+
+        self.txt_nord_pass = QLineEdit()
+        self.txt_nord_pass.setPlaceholderText("NordVPN Service Password")
+        form.addRow("NordVPN Password:", self.txt_nord_pass)
+
+        self.chk_proxy = QCheckBox("Bật NordVPN xoay IP")
         form.addRow("", self.chk_proxy)
 
         self.chk_autostart = QCheckBox("Khởi động cùng Windows")
         form.addRow("", self.chk_autostart)
 
         layout.addLayout(form)
-
-        layout.addWidget(QLabel("Danh sách Proxy đầu vào:"))
-        self.txt_proxies = QTextEdit()
-        self.txt_proxies.setPlaceholderText("host:port:user:pass")
-        layout.addWidget(self.txt_proxies)
 
         btn_row = QHBoxLayout()
         btn_row.addStretch()
@@ -100,20 +101,22 @@ class SettingsDialog(QDialog):
         self.spin_batch.setValue(int(self.settings.get("batch_size_per_worker", 500)))
         self.spin_threads.setValue(int(self.settings.get("thread_count", 5)))
         self.spin_wake.setValue(int(self.settings.get("wake_interval_seconds", 15)))
+        self.txt_nord_user.setText(str(self.settings.get("nord_username", "")))
+        self.txt_nord_pass.setText(str(self.settings.get("nord_password", "")))
         self.chk_proxy.setChecked(bool(self.settings.get("use_proxy", True)))
         self.chk_autostart.setChecked(is_autostart_registered())
-        self.txt_proxies.setPlainText("\n".join(self.settings.get("proxies", [])))
 
     def _on_save(self) -> None:
-        proxies = [ln.strip() for ln in self.txt_proxies.toPlainText().splitlines() if ln.strip()]
         new_cfg = dict(self.settings)
         new_cfg["output_dir"] = self.txt_output.text().strip()
         new_cfg["batch_size_per_worker"] = self.spin_batch.value()
         new_cfg["thread_count"] = self.spin_threads.value()
         new_cfg["wake_interval_seconds"] = self.spin_wake.value()
+        new_cfg["nord_username"] = self.txt_nord_user.text().strip()
+        new_cfg["nord_password"] = self.txt_nord_pass.text().strip()
         new_cfg["use_proxy"] = self.chk_proxy.isChecked()
         new_cfg["autostart"] = self.chk_autostart.isChecked()
-        new_cfg["proxies"] = proxies
+        new_cfg["proxies"] = []
 
         save_settings(new_cfg)
         set_autostart(self.chk_autostart.isChecked())

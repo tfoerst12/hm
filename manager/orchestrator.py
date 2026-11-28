@@ -36,6 +36,8 @@ class ManagerOrchestrator:
         timeout_seconds: int = 15,
         use_proxy: bool = True,
         docker_manager_urls: Optional[List[str]] = None,
+        nord_username: str = "",
+        nord_password: str = "",
     ):
         self.ledger = JobLedger(data_dir=data_dir, output_dir=output_dir)
         self.data_dir = data_dir
@@ -45,6 +47,8 @@ class ManagerOrchestrator:
         self.thread_count = max(1, int(thread_count))
         self.timeout_seconds = max(5, int(timeout_seconds))
         self.use_proxy = bool(use_proxy)
+        self.nord_username = str(nord_username or "").strip()
+        self.nord_password = str(nord_password or "").strip()
 
         self._lock = threading.RLock()
         self.docker_manager_urls: List[str] = []
@@ -86,6 +90,19 @@ class ManagerOrchestrator:
     def set_service_urls(self, urls: List[str]) -> None:
         with self._lock:
             self.service_urls = [self._norm(u) for u in urls if self._norm(u)]
+
+    def sync_nord_to_docker_manager(self) -> bool:
+        with self._lock:
+            urls = list(self.docker_manager_urls)
+            payload = {"nord_username": self.nord_username, "nord_password": self.nord_password}
+        for url in urls:
+            try:
+                resp = requests.post(f"{url}/config/nord", json=payload, timeout=15.0)
+                if resp.status_code == 200:
+                    return True
+            except Exception as exc:
+                logger.warning("Loi dong bo NordVPN len Docker Manager %s: %s", url, exc)
+        return False
 
     def sync_urls_to_docker_manager(self, w_urls: List[str], s_urls: List[str]) -> bool:
         self.set_workers(w_urls)
@@ -142,10 +159,12 @@ class ManagerOrchestrator:
 
         payload = {
             "accounts": pending,
-            "proxies": self.proxies,
+            "proxies": [],
             "use_proxy": self.use_proxy,
             "thread_count": self.thread_count,
             "batch_size": self.batch_size,
+            "nord_username": self.nord_username,
+            "nord_password": self.nord_password,
         }
         for url in urls:
             try:
