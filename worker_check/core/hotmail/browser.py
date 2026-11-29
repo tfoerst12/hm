@@ -3,8 +3,11 @@ import re
 import time
 from datetime import datetime, timezone
 from typing import Any
+import urllib.parse
 
 import requests
+
+from .sso_utils import DEFAULT_FIREFOX_UA, extract_html_form_post, normalize_browser_ua
 
 EMAIL_REGEX = re.compile(
     r"^(?!.*[._-]{2})[a-zA-Z0-9][a-zA-Z0-9._-]*@[a-zA-Z0-9-]+(\.[a-zA-Z]{2,})+$"
@@ -25,10 +28,7 @@ PAYMENT_INSTRUMENTS_HOST = "paymentinstruments.mp.microsoft.com"
 PAYMENT_INFO_DELEGATE_CLIENT_ID = "000000000004773A"
 PAYMENT_INFO_DELEGATE_SCOPE = "PIFD.Read PIFD.Create PIFD.Update PIFD.Delete"
 PAYMENT_INFO_DELEGATE_REDIRECT_URI = "https://account.microsoft.com/auth/complete-silent-delegate-auth"
-PAYMENT_DEFAULT_USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-)
+PAYMENT_DEFAULT_USER_AGENT = DEFAULT_FIREFOX_UA
 
 
 def sleep_seconds(seconds: int, stop_event):
@@ -127,9 +127,7 @@ def bytes_to_gb(value: int):
 def _build_html_headers(user_agent: str, referer: str | None = None) -> dict[str, str]:
     headers = {
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Encoding": "identity",
-        "Accept-Language": "en-US",
-        "Connection": "keep-alive",
+        "Accept-Language": "en-US,en;q=0.9",
         "User-Agent": user_agent,
     }
     if referer:
@@ -219,52 +217,100 @@ def _session_get_with_retry(
     raise RuntimeError("SESSION_GET_FAILED")
 
 
-def _fetch_payment_delegate_access_token(session: requests.Session, user_agent: str, timeout_seconds: int) -> tuple[str | None, str | None]:
-    try:
-        _session_get_with_retry(
-            session,
-            OUTLOOK_OWA,
-            headers=_build_html_headers(user_agent, LOGIN_INLINE_CONNECT),
-            timeout_seconds=timeout_seconds,
-            attempts=2,
-        )
-    except Exception:
-        pass
+def _run_delegate_authorize_flow(
+    session: requests.Session,
+    start_url: str,
+    user_agent: str,
+    timeout_seconds: int,
+) -> tuple[str | None, str | None, str]:
+    """Theo doi redirect thu cong va xu ly form fmHF/consent de lay PIFD delegate access_token."""
+    current_url = start_url
+    method = "GET"
+    post_data: dict[str, str] | None = None
+    last_error = "PAYMENT_ACCESS_TOKEN_MISSING"
 
-    authorize_uri = (
-        f"{OAUTH_AUTHORIZE_BASE}?client_id={requests.utils.quote(PAYMENT_INFO_DELEGATE_CLIENT_ID, safe='')}"
+    for _ in range(8):
+        headers = _build_html_headers(user_agent, ACCOUNT_MICROSOFT)
+        if method == "POST":
+            resp = session.post(
+                current_url,
+                data=post_data or {},
+                headers=headers,
+                timeout=timeout_seconds,
+                allow_redirects=False,
+            )
+            method = "GET"
+            post_data = None
+        else:
+            resp = session.get(
+                current_url,
+                headers=headers,
+                timeout=timeout_seconds,
+                allow_redirects=False,
+            )
+
+        location = resp.headers.get("Location")
+        access_token = _try_extract_access_token(
+            getattr(resp, "url", None),
+            location,
+            resp.text,
+        )
+        if access_token:
+            return access_token, _extract_amc_ms_cv(resp), ""
+
+        if location and resp.status_code in (301, 302, 303, 307, 308):
+            next_url = urllib.parse.urljoin(current_url, location.strip())
+            if "error=" in next_url.lower():
+                last_error = f"OAUTH_REDIRECT_ERROR: {next_url.split('#', 1)[-1][:120]}"
+                return None, None, last_error
+            current_url = next_url
+            continue
+
+        form_res = extract_html_form_post(resp.text, current_url, consent_yes=True)
+        if form_res is not None:
+            current_url, post_data = form_res
+            method = "POST"
+            continue
+
+        last_error = f"PAYMENT_ACCESS_TOKEN_MISSING_HTTP_{resp.status_code}"
+        break
+
+    return None, None, last_error
+
+
+def _fetch_payment_delegate_access_token(
+    session: requests.Session,
+    user_agent: str,
+    timeout_seconds: int,
+    email: str = "",
+) -> tuple[str | None, str | None]:
+    base_params = (
+        f"client_id={requests.utils.quote(PAYMENT_INFO_DELEGATE_CLIENT_ID, safe='')}"
         f"&response_type=token"
         f"&scope={requests.utils.quote(PAYMENT_INFO_DELEGATE_SCOPE, safe='')}"
         f"&redirect_uri={requests.utils.quote(PAYMENT_INFO_DELEGATE_REDIRECT_URI, safe='')}"
-        f"&prompt=none"
+    )
+    hint_param = f"&login_hint={requests.utils.quote(email, safe='')}" if email else ""
+    candidate_uris = (
+        f"{OAUTH_AUTHORIZE_BASE}?{base_params}&prompt=none{hint_param}",
+        f"{OAUTH_AUTHORIZE_BASE}?{base_params}{hint_param}",
     )
     last_error = "PAYMENT_ACCESS_TOKEN_MISSING"
 
-    for _attempt in range(3):
+    for uri in candidate_uris:
         try:
-            authorize_response = _session_get_with_retry(
+            access_token, amc_ms_cv, flow_err = _run_delegate_authorize_flow(
                 session,
-                authorize_uri,
-                headers=_build_html_headers(user_agent, ACCOUNT_MICROSOFT),
-                timeout_seconds=timeout_seconds,
-                attempts=2,
+                uri,
+                user_agent,
+                timeout_seconds,
             )
+            if access_token:
+                return access_token, amc_ms_cv
+            if flow_err:
+                last_error = flow_err
         except Exception as exc:
             last_error = str(exc)
-            continue
-
-        final_url = authorize_response.url
-        redirect_location = authorize_response.headers.get("Location")
-        access_token = _try_extract_access_token(
-            final_url,
-            redirect_location,
-            authorize_response.text,
-        )
-        if access_token:
-            return access_token, _extract_amc_ms_cv(authorize_response)
-
-        last_error = f"PAYMENT_ACCESS_TOKEN_MISSING_HTTP_{authorize_response.status_code}"
-        time.sleep(0.3)
 
     return None, last_error
 
@@ -421,15 +467,23 @@ def _did_fetch_payment_succeed(payment_info: str | None, payment_err: str | None
     return "RESULT_STATUS: FETCH_ERROR" not in text
 
 
-def _get_payment_methods_once(session: requests.Session, user_agent: str, timeout_seconds: int):
+def _get_payment_methods_once(
+    session: requests.Session,
+    user_agent: str,
+    timeout_seconds: int,
+    email: str = "",
+):
     failure_result = "Payment Methods = [] | RESULT_STATUS: FETCH_ERROR"
     try:
-        payment_user_agent = str(user_agent or "").strip() or PAYMENT_DEFAULT_USER_AGENT
-        if "thunderbird" in payment_user_agent.lower():
-            payment_user_agent = PAYMENT_DEFAULT_USER_AGENT
+        payment_user_agent = normalize_browser_ua(user_agent)
         payment_timeout = max(30, int(timeout_seconds or 0))
 
-        access_token, amc_ms_cv = _fetch_payment_delegate_access_token(session, payment_user_agent, payment_timeout)
+        access_token, amc_ms_cv = _fetch_payment_delegate_access_token(
+            session,
+            payment_user_agent,
+            payment_timeout,
+            email=email,
+        )
         if not access_token:
             return failure_result, amc_ms_cv or "PAYMENT_ACCESS_TOKEN_MISSING"
 
@@ -438,15 +492,12 @@ def _get_payment_methods_once(session: requests.Session, user_agent: str, timeou
             "Pragma": "no-cache",
             "Accept": "application/json",
             "Accept-Language": "en-US,en;q=0.9",
-            "Connection": "keep-alive",
             "Authorization": f'MSADELEGATE1.0="{access_token}"',
-            "Host": PAYMENT_INSTRUMENTS_HOST,
             "Origin": ACCOUNT_MICROSOFT.rstrip("/"),
             "Referer": ACCOUNT_MICROSOFT,
             "Sec-Fetch-Dest": "empty",
             "Sec-Fetch-Mode": "cors",
             "Sec-Fetch-Site": "same-site",
-            "Sec-GPC": "1",
             "Content-Type": "application/json",
         }
         if amc_ms_cv:
@@ -460,7 +511,12 @@ def _get_payment_methods_once(session: requests.Session, user_agent: str, timeou
             attempts=2,
         )
         if response.status_code in {401, 403}:
-            access_token, amc_ms_cv = _fetch_payment_delegate_access_token(session, payment_user_agent, payment_timeout)
+            access_token, amc_ms_cv = _fetch_payment_delegate_access_token(
+                session,
+                payment_user_agent,
+                payment_timeout,
+                email=email,
+            )
             if access_token:
                 headers["Authorization"] = f'MSADELEGATE1.0="{access_token}"'
                 if amc_ms_cv:
@@ -609,8 +665,18 @@ def _get_payment_methods_once(session: requests.Session, user_agent: str, timeou
         return failure_result, f"PAYMENT_EXCEPTION: {exc}"
 
 
-def get_payment_methods(session: requests.Session, user_agent: str, timeout_seconds: int):
-    payment_info, payment_err = _get_payment_methods_once(session, user_agent, timeout_seconds)
+def get_payment_methods(
+    session: requests.Session,
+    user_agent: str,
+    timeout_seconds: int,
+    email: str = "",
+):
+    payment_info, payment_err = _get_payment_methods_once(
+        session,
+        user_agent,
+        timeout_seconds,
+        email=email,
+    )
     if _did_fetch_payment_succeed(payment_info, payment_err):
         return payment_info, payment_err
 
@@ -624,6 +690,7 @@ def get_payment_methods(session: requests.Session, user_agent: str, timeout_seco
             session,
             user_agent,
             timeout_seconds,
+            email=email,
         )
     finally:
         session.proxies.clear()

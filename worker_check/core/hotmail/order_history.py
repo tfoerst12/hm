@@ -1,75 +1,133 @@
 import html
 import re
-from typing import Optional, Tuple
+from typing import Dict, Optional, Tuple
+import urllib.parse
 import requests
+
+from .sso_utils import extract_html_form_post, normalize_browser_ua
 
 ORDERS_PAGE_URL = "https://account.microsoft.com/billing/orders?lang=en-US"
 ORDERS_LIST_API = "https://account.microsoft.com/billing/orders/list"
 
-META_REFRESH_RX = re.compile(r'content=[\"\']\d+;([^\"]+)[\"\']', re.IGNORECASE)
-FORM_ACTION_RX = re.compile(r'action=[\"\']([^\"\']*)[\"\']', re.IGNORECASE)
-FORM_INPUTS_RX = re.compile(r'<input[^>]*name=[\"\']([^\"\']*)[\"\'][^>]*value=[\"\']([^\"\']*)[\"\']', re.IGNORECASE)
+META_REFRESH_RX = re.compile(
+    r'<meta[^>]+http-equiv=[\"\']?refresh[\"\']?[^>]+content=[\"\']\s*\d+\s*;\s*(?:url\s*=\s*)?([^\"\'>]+)',
+    re.IGNORECASE,
+)
 RVT_RX = re.compile(r'name=[\"\']__RequestVerificationToken[\"\'][^>]*value=[\"\']([^\"\']*)[\"\']', re.IGNORECASE)
+RVT_ALT_RX = re.compile(r'value=[\"\']([^\"\']*)[\"\'][^>]*name=[\"\']__RequestVerificationToken[\"\']', re.IGNORECASE)
 USER_MARKET_RX = re.compile(r'\"userMarket\"\s*:\s*\"([A-Z]{2})\"', re.IGNORECASE)
+
+
+def _inject_login_hint(url: str, email: str) -> str:
+    if not email:
+        return url
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if "login.microsoftonline.com" not in host or "/authorize" not in parsed.path.lower():
+        return url
+    qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+    if "login_hint" in qs:
+        return url
+    sep = "&" if parsed.query else "?"
+    return f"{url}{sep}login_hint={urllib.parse.quote(email)}"
+
+
+def _complete_orders_sso(
+    session: requests.Session,
+    req_headers: Dict[str, str],
+    timeout_seconds: int,
+    email: str = "",
+) -> Tuple[str, str]:
+    """Theo doi chuyen huong OAuth2 / fmHF nhieu buoc tu billing/orders qua login.live.com."""
+    current_url = ORDERS_PAGE_URL
+    page_html = ""
+    method = "GET"
+    post_data: Optional[Dict[str, str]] = None
+
+    for _ in range(10):
+        if method == "POST":
+            resp = session.post(
+                current_url,
+                data=post_data or {},
+                headers=req_headers,
+                timeout=timeout_seconds,
+                allow_redirects=False,
+            )
+            method = "GET"
+            post_data = None
+        else:
+            resp = session.get(
+                current_url,
+                headers=req_headers,
+                timeout=timeout_seconds,
+                allow_redirects=False,
+            )
+
+        page_html = str(resp.text or "")
+        location = resp.headers.get("Location")
+        if location and resp.status_code in (301, 302, 303, 307, 308):
+            next_url = urllib.parse.urljoin(current_url, location.strip())
+            current_url = _inject_login_hint(next_url, email)
+            continue
+
+        form_res = extract_html_form_post(page_html, current_url)
+        if form_res is not None:
+            current_url, post_data = form_res
+            method = "POST"
+            continue
+
+        refresh_m = META_REFRESH_RX.search(page_html)
+        if refresh_m:
+            cand_url = html.unescape(refresh_m.group(1).strip())
+            if cand_url and "jsdisabled" not in cand_url.lower():
+                current_url = _inject_login_hint(urllib.parse.urljoin(current_url, cand_url), email)
+                continue
+
+        break
+
+    return page_html, current_url
 
 
 def get_order_history(
     session: requests.Session,
     user_agent: str,
     timeout_seconds: int = 15,
+    email: str = "",
 ) -> Tuple[str, Optional[str], Optional[str]]:
     """
     Lay lich su order (Order History) tu account.microsoft.com cho tai khoan da dang nhap.
     Tra ve tuple: (orders_string, user_market, error_message).
-    - orders_string: 'Orders = [Item1 (Total - Date), ...]' hoac 'Orders = []'
-    - user_market: Ma quoc gia (VD: 'BR', 'US') neu tim thay trong session SSO
-    - error_message: None neu thanh cong, hoac string loi neu xay ra van de
     """
     if session is None:
         return "Orders = []", None, "SESSION_IS_NONE"
 
+    clean_ua = normalize_browser_ua(user_agent)
     req_headers = {
-        "User-Agent": user_agent,
+        "User-Agent": clean_ua,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
-        "Connection": "keep-alive",
     }
 
     user_market = None
 
     try:
-        # Buoc 1: Goi GET toi trang billing orders
-        r1 = session.get(ORDERS_PAGE_URL, headers=req_headers, timeout=timeout_seconds)
-        
-        # Buoc 2: Kiem tra meta refresh SSO
-        refresh_match = META_REFRESH_RX.search(r1.text)
-        page_html = r1.text
-        
-        if refresh_match:
-            redirect_url = refresh_match.group(1).replace("&amp;", "&")
-            r2 = session.get(redirect_url, headers=req_headers, timeout=timeout_seconds)
-            
-            # Buoc 3: Submit SSO form fmHF neu co
-            act_match = FORM_ACTION_RX.search(r2.text)
-            if act_match:
-                post_url = act_match.group(1).replace("&amp;", "&")
-                form_data = dict(FORM_INPUTS_RX.findall(r2.text))
-                r3 = session.post(post_url, data=form_data, headers=req_headers, timeout=timeout_seconds)
-                page_html = r3.text
+        page_html, landed_url = _complete_orders_sso(
+            session,
+            req_headers,
+            timeout_seconds=timeout_seconds,
+            email=str(email or "").strip(),
+        )
 
-        # Trích xuất userMarket neu co trong page html
         m_market = USER_MARKET_RX.search(page_html)
         if m_market:
             user_market = m_market.group(1).upper()
 
-        # Buoc 4: Trich xuat token RequestVerificationToken
-        rvt_match = RVT_RX.search(page_html)
+        rvt_match = RVT_RX.search(page_html) or RVT_ALT_RX.search(page_html)
         rvt = rvt_match.group(1) if rvt_match else ""
 
-        # Buoc 5: Goi REST API /billing/orders/list
         api_headers = {
-            "User-Agent": user_agent,
-            "Referer": ORDERS_PAGE_URL,
+            "User-Agent": clean_ua,
+            "Referer": landed_url or ORDERS_PAGE_URL,
             "Accept": "application/json, text/plain, */*",
             "Accept-Language": "en-US,en;q=0.9",
             "X-Requested-With": "XMLHttpRequest",
@@ -87,12 +145,29 @@ def get_order_history(
             "lang": "en-US",
         }
 
-        res = session.get(ORDERS_LIST_API, params=api_params, headers=api_headers, timeout=timeout_seconds)
+        res = session.get(
+            ORDERS_LIST_API,
+            params=api_params,
+            headers=api_headers,
+            timeout=timeout_seconds,
+            allow_redirects=False,
+        )
+        if res.status_code in (301, 302, 303, 307, 308):
+            return "Orders = []", user_market, f"ORDERS_AUTH_REDIRECT_{res.status_code}"
         if res.status_code != 200:
             return "Orders = []", user_market, f"API_HTTP_{res.status_code}"
 
-        data = res.json()
-        raw_orders = data.get("orders", []) if isinstance(data, dict) else []
+        try:
+            data = res.json()
+        except Exception:
+            return "Orders = []", user_market, "ORDERS_NON_JSON_RESPONSE"
+
+        if isinstance(data, dict):
+            raw_orders = data.get("orders") or data.get("Orders") or []
+        elif isinstance(data, list):
+            raw_orders = data
+        else:
+            raw_orders = []
 
         if not raw_orders:
             return "Orders = []", user_market, None

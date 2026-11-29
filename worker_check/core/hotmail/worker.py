@@ -1308,6 +1308,7 @@ def worker_main(
                             session,
                             session_ua,
                             timeout_seconds,
+                            email=email,
                         )
                         if payment_info:
                             payment_info_text = payment_info
@@ -1325,6 +1326,7 @@ def worker_main(
                             session,
                             session_ua,
                             timeout_seconds,
+                            email=email,
                         )
                         if orders_err:
                             worker_log(
@@ -1340,9 +1342,8 @@ def worker_main(
                             payment_info=payment_info,
                             timeout_seconds=min(5, int(timeout_seconds or 5)),
                             session=session,
+                            order_market=order_market,
                         )
-                        if (not country or country == "UNKNOWN") and order_market:
-                            country = order_market
                         country_text = f"Country: {country}" if country else "Country: UNKNOWN"
 
                         line = f"{data} | {country_text} | {payment_info_text} | {orders_text}"

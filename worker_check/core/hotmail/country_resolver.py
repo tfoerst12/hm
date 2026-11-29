@@ -90,36 +90,41 @@ def extract_country_from_email_domain(email: str) -> str:
     return ""
 
 
-def extract_country_from_token(access_token: Optional[str], timeout_seconds: int = 5) -> str:
+def _extract_country_from_locale(locale_value: Optional[str]) -> str:
+    text = str(locale_value or "").strip().replace("_", "-")
+    if "-" not in text:
+        return ""
+    country = text.split("-")[-1].strip().upper()
+    if len(country) == 2 and country.isalpha():
+        return country
+    return ""
+
+
+def _normalize_country_code(value: Optional[str]) -> str:
+    code = str(value or "").strip().upper()
+    if len(code) == 2 and code.isalpha() and code != "XX":
+        return code
+    return ""
+
+
+def _query_graph_country_signals(access_token: Optional[str], timeout_seconds: int = 5) -> tuple[str, str]:
     """
-    Goi truc tiep cac API ho so nguoi dung cua Microsoft qua access_token:
-    1. /oidc/userinfo (OpenID Connect UserInfo - locale goc cua tai khoan)
-    2. /v1.0/me (Microsoft Graph User Profile - country, usageLocation, preferredLanguage)
-    3. /beta/me/settings/regionalAndLanguageSettings (Cai dat vung va ngon ngu hien thi)
+    Tra ve (strict_country, ui_locale_fallback) trong 1 lan goi Graph API:
+    - strict_country: country / usageLocation / defaultRegionalFormat / profile addresses
+    - ui_locale_fallback: preferredLanguage / defaultDisplayLanguage
     """
     token = str(access_token or "").strip()
     if not token:
-        return ""
+        return "", ""
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/json",
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     }
     timeout = max(3, int(timeout_seconds or 5))
+    ui_fallback = ""
 
-    # 1. Thu endpoint /oidc/userinfo lay locale ho so goc cua Microsoft
-    try:
-        r = requests.get("https://graph.microsoft.com/oidc/userinfo", headers=headers, timeout=timeout)
-        if r.status_code == 200:
-            locale = str(r.json().get("locale", "")).strip().replace("_", "-")
-            if "-" in locale:
-                country = locale.split("-")[-1].strip().upper()
-                if len(country) == 2 and country.isalpha():
-                    return country
-    except Exception:
-        pass
-
-    # 2. Thu endpoint /v1.0/me lay usageLocation hoac country khai bao trong profile
+    # 1. /v1.0/me: uu tien country / usageLocation thuc te truoc preferredLanguage
     try:
         r = requests.get(
             "https://graph.microsoft.com/v1.0/me?$select=country,usageLocation,preferredLanguage",
@@ -129,18 +134,14 @@ def extract_country_from_token(access_token: Optional[str], timeout_seconds: int
         if r.status_code == 200:
             data = r.json()
             for key in ("country", "usageLocation"):
-                val = str(data.get(key) or "").strip().upper()
-                if len(val) == 2 and val.isalpha():
-                    return val
-            pref = str(data.get("preferredLanguage") or "").strip().replace("_", "-")
-            if "-" in pref:
-                country = pref.split("-")[-1].strip().upper()
-                if len(country) == 2 and country.isalpha():
-                    return country
+                val = _normalize_country_code(data.get(key))
+                if val:
+                    return val, ""
+            ui_fallback = _extract_country_from_locale(data.get("preferredLanguage"))
     except Exception:
         pass
 
-    # 3. Thu endpoint Regional & Language Settings
+    # 2. /beta/me/settings/regionalAndLanguageSettings: uu tien defaultRegionalFormat truoc defaultDisplayLanguage
     try:
         r = requests.get(
             "https://graph.microsoft.com/beta/me/settings/regionalAndLanguageSettings",
@@ -149,21 +150,76 @@ def extract_country_from_token(access_token: Optional[str], timeout_seconds: int
         )
         if r.status_code == 200:
             doc = r.json()
-            disp = doc.get("defaultDisplayLanguage", {})
-            locale = str(disp.get("locale", "")).strip().replace("_", "-")
-            if "-" in locale:
-                country = locale.split("-")[-1].strip().upper()
-                if len(country) == 2 and country.isalpha():
-                    return country
             reg_fmt = doc.get("defaultRegionalFormat", {})
-            reg_locale = str(reg_fmt.get("locale", "")).strip().replace("_", "-") if isinstance(reg_fmt, dict) else ""
-            if "-" in reg_locale:
-                country = reg_locale.split("-")[-1].strip().upper()
-                if len(country) == 2 and country.isalpha():
-                    return country
+            reg_c = _extract_country_from_locale(
+                reg_fmt.get("locale", "") if isinstance(reg_fmt, dict) else ""
+            )
+            if reg_c:
+                return reg_c, ""
+            if not ui_fallback:
+                disp = doc.get("defaultDisplayLanguage", {})
+                ui_fallback = _extract_country_from_locale(
+                    disp.get("locale", "") if isinstance(disp, dict) else ""
+                )
     except Exception:
         pass
 
+    # 3. /beta/me/profile: dia chi khai bao trong ho so neu co
+    try:
+        r = requests.get(
+            "https://graph.microsoft.com/beta/me/profile",
+            headers=headers,
+            timeout=timeout,
+        )
+        if r.status_code == 200:
+            prof = r.json()
+            for addr in prof.get("addresses", []) or []:
+                if not isinstance(addr, dict):
+                    continue
+                detail = addr.get("detail") if isinstance(addr.get("detail"), dict) else {}
+                c_addr = _normalize_country_code(
+                    detail.get("countryOrRegion") or addr.get("countryOrRegion")
+                )
+                if c_addr:
+                    return c_addr, ""
+    except Exception:
+        pass
+
+    return "", ui_fallback
+
+
+def _fetch_oidc_userinfo_country(access_token: Optional[str], timeout_seconds: int = 5) -> str:
+    token = str(access_token or "").strip()
+    if not token:
+        return ""
+    try:
+        r = requests.get(
+            "https://graph.microsoft.com/oidc/userinfo",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/json",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            },
+            timeout=max(3, int(timeout_seconds or 5)),
+        )
+        if r.status_code == 200:
+            return _extract_country_from_locale(r.json().get("locale", ""))
+    except Exception:
+        pass
+    return ""
+
+
+def extract_country_from_token(
+    access_token: Optional[str],
+    timeout_seconds: int = 5,
+    *,
+    include_ui_locale_fallback: bool = True,
+) -> str:
+    strict_c, ui_c = _query_graph_country_signals(access_token, timeout_seconds=timeout_seconds)
+    if strict_c:
+        return strict_c
+    if include_ui_locale_fallback:
+        return ui_c or _fetch_oidc_userinfo_country(access_token, timeout_seconds=timeout_seconds)
     return ""
 
 
@@ -173,28 +229,43 @@ def resolve_account_country(
     payment_info: Optional[str] = None,
     timeout_seconds: int = 5,
     session: Optional[requests.Session] = None,
+    order_market: Optional[str] = None,
 ) -> str:
     """
     Xac dinh quoc gia thuc te cua tai khoan sau khi login theo thu tu uu tien:
     1. Dia chi thanh toan that cua the / ngan hang trong Microsoft Account (Billing Address)
-    2. Du lieu ho so nguoi dung truc tiep tu Microsoft Graph Profile API (/oidc/userinfo, /me, regional settings)
-    3. Ten mien email ccTLD quoc gia (neu co nhu .co.jp, .fr, .ch) lam fallback cuoi
-    4. UNKNOWN neu khong xac dinh duoc
+    2. Thi truong tai khoan (userMarket tu account.microsoft.com)
+    3. Du lieu ho so / vung thuc te tu Microsoft Graph (country, usageLocation, regionalFormat, addresses)
+    4. Ten mien email ccTLD quoc gia (neu co nhu .co.jp, .fr, .de)
+    5. Fallback ngon ngu giao dien (preferredLanguage / /oidc/userinfo) hoac UNKNOWN
     """
+    _ = session
     # 1. Kiem tra dia chi thanh toan thuc te (chinh xac nhat tu payment instruments)
     c_pay = extract_country_from_payment_info(payment_info)
     if c_pay:
         return c_pay
 
-    # 2. Goi truc tiep API ho so nguoi dung cua Microsoft qua access_token cua tai khoan vua login
-    c_token = extract_country_from_token(access_token, timeout_seconds=timeout_seconds)
-    if c_token:
-        return c_token
+    # 2. Kiem tra userMarket thuc te tu trang billing/orders cua Microsoft Account
+    c_market = _normalize_country_code(order_market)
+    if c_market:
+        return c_market
 
-    # 3. Kiem tra qua ten mien email quoc gia dac thu (chi ap dung cho domain co ma quoc gia nhu .jp, .fr)
+    # 3. Goi Graph API ho so / regional format 1 lan duy nhat (tranh goi lap lai)
+    c_strict, c_ui = _query_graph_country_signals(access_token, timeout_seconds=timeout_seconds)
+    if c_strict:
+        return c_strict
+
+    # 4. Kiem tra qua ten mien email quoc gia dac thu (chi ap dung cho domain co ma quoc gia nhu .jp, .fr)
     c_domain = extract_country_from_email_domain(email)
     if c_domain:
         return c_domain
+
+    # 5. Fallback cuoi cung theo locale/ngon ngu giao dien tu token
+    if c_ui:
+        return c_ui
+    c_oidc = _fetch_oidc_userinfo_country(access_token, timeout_seconds=timeout_seconds)
+    if c_oidc:
+        return c_oidc
 
     return "UNKNOWN"
 
