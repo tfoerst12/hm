@@ -173,6 +173,7 @@ class NordProxyPool:
         self.total_leases = 0
         self.total_rotations = 0
         self.last_error = ""
+        self._probed_with_creds = bool(self.cfg.get("nord_username") and self.cfg.get("nord_password"))
         self._on_slot_updated_cb = None
 
         self._load_persisted_catalog()
@@ -203,9 +204,21 @@ class NordProxyPool:
         u = str(username or "").strip()
         p = str(password or "").strip()
         with self._lock:
+            old_u = str(self.cfg.get("nord_username", "") or "").strip()
+            old_p = str(self.cfg.get("nord_password", "") or "").strip()
+            changed = (u != old_u or p != old_p)
+            need_reprobe = bool(u and p) and (changed or not self._probed_with_creds)
             self.cfg["nord_username"] = u
             self.cfg["nord_password"] = p
             self.last_error = ""
+            if need_reprobe:
+                for slot in self.slots:
+                    slot["status"] = "empty"
+                    slot["proxy_hostname"] = ""
+                    slot["station_ip"] = ""
+                    slot["leased_by"] = ""
+                    slot["leased_at"] = 0.0
+                    slot["active_leases"] = 0
             try:
                 with open(self.nord_file, "w", encoding="utf-8") as f:
                     json.dump({"nord_username": u, "nord_password": p}, f, indent=2, ensure_ascii=False)
@@ -404,7 +417,6 @@ class NordProxyPool:
         self._batch_filling = True
         filled = 0
         tried_hosts: Set[str] = set()
-        fallback_nodes: List[Dict[str, Any]] = []
         auth_407_count = 0
         probed_total = 0
 
@@ -433,7 +445,8 @@ class NordProxyPool:
                 # Nha lock trong luc probe mang song song de khong chan /status hoac /lease_proxies
                 self._lock.release()
                 try:
-                    def _check_one(cand: Dict[str, Any]) -> Tuple[Dict[str, Any], bool, str]:
+                    def _check_one(cand: Dict[str, Any]) -> Tuple[Dict[str, Any], bool, str, float]:
+                        t0 = time.monotonic()
                         ok, reason = self._probe_node(
                             str(cand.get("proxy_hostname", "")),
                             int(cand.get("proxy_port", 89) or 89),
@@ -441,7 +454,7 @@ class NordProxyPool:
                             password=p,
                             timeout=probe_timeout,
                         )
-                        return cand, ok, reason
+                        return cand, ok, reason, time.monotonic() - t0
 
                     workers = max(1, min(20, len(candidates)))
                     with ThreadPoolExecutor(max_workers=workers) as ex:
@@ -449,16 +462,20 @@ class NordProxyPool:
                 finally:
                     self._lock.acquire()
 
-                verified: List[Dict[str, Any]] = []
-                for cand, ok, reason in results:
+                verified_pairs: List[Tuple[float, Dict[str, Any]]] = []
+                for cand, ok, reason, elapsed in results:
                     probed_total += 1
                     if ok:
-                        verified.append(cand)
+                        verified_pairs.append((elapsed, cand))
                     else:
                         if reason == "auth_407":
                             auth_407_count += 1
-                            fallback_nodes.append(cand)
                         self._record_used_ip(cand.get("station_ip", ""), cand.get("proxy_hostname", ""))
+
+                verified_pairs.sort(key=lambda x: x[0])
+                verified: List[Dict[str, Any]] = [c for _lat, c in verified_pairs]
+                if filled == 0 and verified:
+                    self._probed_with_creds = bool(u and p)
 
                 for slot in self.slots:
                     if not verified:
@@ -474,13 +491,8 @@ class NordProxyPool:
             if u and p and probed_total > 0 and auth_407_count == probed_total:
                 self.last_error = "NordVPN tra ve HTTP 407 (sai hoac het han credentials)"
                 logger.warning("Tat ca %d node NordVPN tra ve 407 Proxy Auth Failed!", probed_total)
-                for slot in self.slots:
-                    if not fallback_nodes:
-                        break
-                    if slot["status"] == "empty" or not slot.get("proxy_hostname"):
-                        if self._assign_node(slot, fallback_nodes.pop(0)):
-                            filled += 1
             elif filled > 0:
+                self._probed_with_creds = bool(u and p)
                 self.last_error = ""
             return filled
         finally:
@@ -626,12 +638,18 @@ class NordProxyPool:
         }
 
     def lease_proxies(self, count: int = 3, worker_id: str = "") -> List[Dict[str, Any]]:
-        """Cap lan luot `count` proxy trong lo 50 IP co dinh; tu dong chia se slot it tai khi vuot 50 luong dong thoi."""
+        """Cap lan luot `count` proxy trong lo 50 IP; uu tien slot ranh va it tai nhat."""
         need = max(1, min(int(count or 1), self.slot_count))
-        with self._lock:
-            self._reclaim_expired_locked()
-            self._maybe_rotate_batch_by_time_locked()
+        for _wait in range(3):
+            with self._lock:
+                self._reclaim_expired_locked()
+                self._maybe_rotate_batch_by_time_locked()
+                has_any = any(s.get("proxy_hostname") for s in self.slots)
+                if has_any or not self._batch_filling:
+                    break
+            time.sleep(0.5)
 
+        with self._lock:
             leased: List[Dict[str, Any]] = []
             picked_ids: Set[int] = set()
             now = time.time()
@@ -654,7 +672,6 @@ class NordProxyPool:
                     picked_ids.add(slot["slot_id"])
                     leased.append(self._build_lease_payload(slot))
 
-            # Neu toan bo 50 slot dang ban dong thoi (nhieu worker x nhieu luong), chia se slot it active nhat thay vi tra rong gay NoLiveProxy
             if len(leased) < need:
                 shared_candidates = [
                     s for s in self.slots
@@ -682,9 +699,9 @@ class NordProxyPool:
 
             return leased
 
-    def release_proxies(self, slot_ids: List[int], rotate: bool = True) -> Dict[str, Any]:
-        """Tra slot ve ready trong lo 50 IP co dinh; chi doi sang 50 IP moi sau khi du 10 phut (600s)."""
-        _ = rotate
+    def release_proxies(self, slot_ids: List[int], rotate: bool = True, bad: bool = False) -> Dict[str, Any]:
+        """Tra slot ve ready; neu bad=True thi loai bo ngay node loi khoi slot va thay node song khac."""
+        replaced = 0
         released_slots: List[Dict[str, Any]] = []
         with self._lock:
             for raw_id in slot_ids:
@@ -695,12 +712,26 @@ class NordProxyPool:
                 if sid < 0 or sid >= len(self.slots):
                     continue
                 slot = self.slots[sid]
-                remaining = max(0, int(slot.get("active_leases", 0) or 0) - 1)
-                slot["active_leases"] = remaining
-                if remaining == 0:
-                    slot["status"] = "ready" if slot.get("proxy_hostname") else "empty"
+                if bad:
+                    old_ip = str(slot.get("station_ip", "") or "").strip()
+                    old_host = str(slot.get("proxy_hostname", "") or "").strip().lower()
+                    if old_ip or old_host:
+                        self._record_used_ip(old_ip, old_host)
+                    slot["proxy_hostname"] = ""
+                    slot["station_ip"] = ""
+                    slot["status"] = "empty"
                     slot["leased_by"] = ""
                     slot["leased_at"] = 0.0
+                    slot["active_leases"] = 0
+                    replaced += 1
+                    self.total_rotations += 1
+                else:
+                    remaining = max(0, int(slot.get("active_leases", 0) or 0) - 1)
+                    slot["active_leases"] = remaining
+                    if remaining == 0:
+                        slot["status"] = "ready" if slot.get("proxy_hostname") else "empty"
+                        slot["leased_by"] = ""
+                        slot["leased_at"] = 0.0
                 released_slots.append({
                     "slot_id": sid,
                     "station_ip": slot.get("station_ip", ""),
@@ -708,7 +739,9 @@ class NordProxyPool:
                     "status": slot["status"],
                 })
             batch_rotated = self._maybe_rotate_batch_by_time_locked()
-        return {"rotated": batch_rotated, "retired": len(released_slots), "slots": released_slots}
+        if replaced > 0:
+            self._replenish_event.set()
+        return {"rotated": replaced or batch_rotated, "retired": len(released_slots), "slots": released_slots}
 
     def get_status(self) -> Dict[str, Any]:
         with self._lock:

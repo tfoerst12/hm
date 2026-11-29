@@ -196,10 +196,11 @@ class DockerProxyHandler(BaseHTTPRequestHandler):
                 raw_ids = [body.get("slot_id")]
             slot_ids = list(raw_ids or [])
             rotate = bool(body.get("rotate", True))
+            bad = bool(body.get("bad", False))
             if _active_mode() == "manual" and _MANUAL_POOL is not None:
                 res = _MANUAL_POOL.release_proxies(slot_ids=slot_ids, rotate=rotate)
             else:
-                res = pool.release_proxies(slot_ids=slot_ids, rotate=rotate)
+                res = pool.release_proxies(slot_ids=slot_ids, rotate=rotate, bad=bad)
             self._send_json(HTTPStatus.OK, {"success": True, **res})
         else:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})

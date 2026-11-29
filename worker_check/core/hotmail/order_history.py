@@ -88,20 +88,17 @@ def _complete_orders_sso(
     return page_html, current_url
 
 
-def get_order_history(
+def _get_order_history_once(
     session: requests.Session,
     user_agent: str,
     timeout_seconds: int = 15,
     email: str = "",
 ) -> Tuple[str, Optional[str], Optional[str]]:
-    """
-    Lay lich su order (Order History) tu account.microsoft.com cho tai khoan da dang nhap.
-    Tra ve tuple: (orders_string, user_market, error_message).
-    """
     if session is None:
         return "Orders = []", None, "SESSION_IS_NONE"
 
     clean_ua = normalize_browser_ua(user_agent)
+    order_timeout = max(15, min(int(timeout_seconds or 15), 25))
     req_headers = {
         "User-Agent": clean_ua,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -114,7 +111,7 @@ def get_order_history(
         page_html, landed_url = _complete_orders_sso(
             session,
             req_headers,
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=order_timeout,
             email=str(email or "").strip(),
         )
 
@@ -149,7 +146,7 @@ def get_order_history(
             ORDERS_LIST_API,
             params=api_params,
             headers=api_headers,
-            timeout=timeout_seconds,
+            timeout=order_timeout,
             allow_redirects=False,
         )
         if res.status_code in (301, 302, 303, 307, 308):
@@ -201,4 +198,44 @@ def get_order_history(
 
     except Exception as exc:
         return "Orders = []", user_market, str(exc)
+
+
+def get_order_history(
+    session: requests.Session,
+    user_agent: str,
+    timeout_seconds: int = 15,
+    email: str = "",
+) -> Tuple[str, Optional[str], Optional[str]]:
+    """
+    Lay lich su order (Order History) tu account.microsoft.com cho tai khoan da dang nhap.
+    Tra ve tuple: (orders_string, user_market, error_message).
+    """
+    orders_text, user_market, err = _get_order_history_once(
+        session,
+        user_agent,
+        timeout_seconds=timeout_seconds,
+        email=email,
+    )
+    if err is None:
+        return orders_text, user_market, None
+
+    original_proxies = dict(getattr(session, "proxies", {}) or {})
+    if not original_proxies:
+        return orders_text, user_market, err
+
+    try:
+        session.proxies.clear()
+        r_orders, r_market, r_err = _get_order_history_once(
+            session,
+            user_agent,
+            timeout_seconds=timeout_seconds,
+            email=email,
+        )
+    finally:
+        session.proxies.clear()
+        session.proxies.update(original_proxies)
+
+    if r_err is None:
+        return r_orders, (r_market or user_market), None
+    return orders_text, (user_market or r_market), err
 

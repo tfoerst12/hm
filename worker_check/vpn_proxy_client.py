@@ -95,7 +95,7 @@ def probe_proxy_alive(proxy_url: str | None, timeout: float = 5.0) -> bool:
 _DEAD_CACHE_TTL = 15.0
 _ALIVE_CACHE_TTL = 20.0
 _PREFETCH_TTL = 20.0
-_PREFETCH_BATCH_SIZE = 2
+_PREFETCH_BATCH_SIZE = 1
 
 
 def load_proxy_servers_from_disk(data_dir: str = "", config_dir: str = "") -> List[str]:
@@ -227,9 +227,9 @@ class DockerProxyClient:
                 self._prefetched.extend(batch[1:])
         return first
 
-    def lease_direct_proxy(self, max_verify_attempts: int = 12, probe_timeout: float = 4.5) -> Optional[Dict[str, Any]]:
+    def lease_direct_proxy(self, max_verify_attempts: int = 4, probe_timeout: float = 2.0) -> Optional[Dict[str, Any]]:
         """Xin proxy tu cum docker_proxy va kiem tra con song (co cache ngan han tranh cham)."""
-        attempts = max(1, int(max_verify_attempts or 12))
+        attempts = max(1, int(max_verify_attempts or 4))
         for _ in range(attempts):
             lease = self._lease_raw_once()
             if not lease:
@@ -261,12 +261,12 @@ class DockerProxyClient:
             self.release_direct_lease(lease, rotate=False)
         return None
 
-    def release_direct_lease(self, lease: Optional[Dict[str, Any]], rotate: bool = True) -> None:
-        """Tra lai slot proxy bat dong bo de khong chan luong check tai khoan ke tiep."""
+    def release_direct_lease(self, lease: Optional[Dict[str, Any]], rotate: bool = True, bad: bool = False) -> None:
+        """Tra lai slot proxy bat dong bo; bao bad=True khi node loi/407/timeout de docker_proxy thay ngay."""
         if not lease or lease.get("slot_id") is None or not lease.get("server_url"):
             return
         url = f"{lease['server_url']}/release_proxy"
-        payload = {"slot_ids": [lease["slot_id"]], "rotate": bool(rotate)}
+        payload = {"slot_ids": [lease["slot_id"]], "rotate": bool(rotate), "bad": bool(bad)}
         try:
             self._release_executor.submit(self._post_json, url, payload, 8.0)
         except Exception:

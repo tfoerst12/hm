@@ -476,7 +476,7 @@ def _get_payment_methods_once(
     failure_result = "Payment Methods = [] | RESULT_STATUS: FETCH_ERROR"
     try:
         payment_user_agent = normalize_browser_ua(user_agent)
-        payment_timeout = min(max(12, int(timeout_seconds or 15)), 20)
+        payment_timeout = max(20, min(int(timeout_seconds or 20), 30))
 
         access_token, amc_ms_cv = _fetch_payment_delegate_access_token(
             session,
