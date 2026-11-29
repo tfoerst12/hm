@@ -1,8 +1,8 @@
 """
 Entry point Docker Proxy Server:
-- Quan ly co dinh 300 proxy NordVPN US (hoac so luong theo config/vpn_config.json), xoay vong dung chung va sau moi 3 phut (180s) doi toan bo sang 300 IP moi.
+- Quan ly co dinh 50 cong proxy NordVPN US (8001..8050), giu nguyen trong 10 phut (600s) roi moi doi sang 50 IP moi.
 - Cap lan luot proxy qua POST /lease_proxies cho nhieu worker_check.
-- Nhan tin hieu tra slot qua POST /release_proxy de giu slot trong lo 300 IP hien tai cho toi chu ky doi lo ke tiep.
+- Nhan tin hieu tra slot qua POST /release_proxy, giu nguyen IP trong chu ky 10 phut.
 """
 
 from __future__ import annotations
@@ -48,15 +48,28 @@ def _active_mode() -> str:
     return "vpn"
 
 
+class _QuietHTTPServer(ThreadingHTTPServer):
+    """HTTP server bo qua BrokenPipeError/ConnectionResetError khi client ngat ket noi som."""
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, TimeoutError, OSError)):
+            return
+        super().handle_error(request, client_address)
+
+
 class DockerProxyHandler(BaseHTTPRequestHandler):
     def _send_json(self, code: int, data: Dict[str, Any]) -> None:
         raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            pass
 
     def _read_json(self) -> Dict[str, Any]:
         try:
@@ -173,11 +186,10 @@ class DockerProxyHandler(BaseHTTPRequestHandler):
                 raw_ids = [body.get("slot_id")]
             slot_ids = list(raw_ids or [])
             rotate = bool(body.get("rotate", True))
-            dead = bool(body.get("dead", False) or body.get("replace", False))
             if _active_mode() == "manual" and _MANUAL_POOL is not None:
                 res = _MANUAL_POOL.release_proxies(slot_ids=slot_ids, rotate=rotate)
             else:
-                res = pool.release_proxies(slot_ids=slot_ids, rotate=rotate, dead=dead)
+                res = pool.release_proxies(slot_ids=slot_ids, rotate=rotate)
             self._send_json(HTTPStatus.OK, {"success": True, **res})
         else:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
@@ -201,7 +213,7 @@ def main() -> None:
         _CLUSTER.start()
 
     port = int(os.environ.get("PORT", 8080))
-    httpd = ThreadingHTTPServer(("0.0.0.0", port), DockerProxyHandler)
+    httpd = _QuietHTTPServer(("0.0.0.0", port), DockerProxyHandler)
     httpd.daemon_threads = True
 
     def _shutdown(signum, frame) -> None:

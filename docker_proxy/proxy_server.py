@@ -18,12 +18,10 @@ logger = logging.getLogger("DockerProxyPorts")
 class _SlotForwarder:
     """Forward HTTP CONNECT qua node NordVPN SSL duoc gan cho tung slot."""
 
-    def __init__(self, slot_id: int, listen_host: str, listen_port: int, ssl_ctx: ssl.SSLContext, on_dead_cb=None) -> None:
-        self.slot_id = slot_id
+    def __init__(self, listen_host: str, listen_port: int, ssl_ctx: ssl.SSLContext) -> None:
         self.listen_host = listen_host
         self.listen_port = listen_port
         self.ssl_ctx = ssl_ctx
-        self.on_dead_cb = on_dead_cb
         self.nord_host = ""
         self.nord_port = 89
         self.nord_user = ""
@@ -93,15 +91,11 @@ class _SlotForwarder:
                     if not h_ln or h_ln in (b"\r\n", b"\n"):
                         break
             except Exception:
-                if self.on_dead_cb:
-                    self.on_dead_cb(self.slot_id)
                 writer.write(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
                 await writer.drain()
                 return
 
             if b"200" not in status:
-                if self.on_dead_cb:
-                    self.on_dead_cb(self.slot_id)
                 writer.write(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
                 await writer.drain()
                 return
@@ -175,13 +169,7 @@ class LocalPortCluster:
         u, p = self.pool.get_credentials()
         for slot in self.pool.get_all_slots():
             sid = slot["slot_id"]
-            fw = _SlotForwarder(
-                sid,
-                self.listen_host,
-                slot["local_port"],
-                self.ssl_ctx,
-                on_dead_cb=getattr(self.pool, "report_dead_slot", None),
-            )
+            fw = _SlotForwarder(self.listen_host, slot["local_port"], self.ssl_ctx)
             fw.update_upstream(str(slot.get("proxy_hostname", "")), int(slot.get("proxy_port", 89) or 89), u, p)
             try:
                 await fw.start()
