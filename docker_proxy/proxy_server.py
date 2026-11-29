@@ -18,10 +18,12 @@ logger = logging.getLogger("DockerProxyPorts")
 class _SlotForwarder:
     """Forward HTTP CONNECT qua node NordVPN SSL duoc gan cho tung slot."""
 
-    def __init__(self, listen_host: str, listen_port: int, ssl_ctx: ssl.SSLContext) -> None:
+    def __init__(self, slot_id: int, listen_host: str, listen_port: int, ssl_ctx: ssl.SSLContext, on_dead_cb=None) -> None:
+        self.slot_id = slot_id
         self.listen_host = listen_host
         self.listen_port = listen_port
         self.ssl_ctx = ssl_ctx
+        self.on_dead_cb = on_dead_cb
         self.nord_host = ""
         self.nord_port = 89
         self.nord_user = ""
@@ -75,21 +77,31 @@ class _SlotForwarder:
                 await writer.drain()
                 return
 
-            up_reader, up_writer = await asyncio.wait_for(
-                asyncio.open_connection(nh, np, ssl=self.ssl_ctx, server_hostname=nh),
-                timeout=8.0,
-            )
-            creds = base64.b64encode(f"{nu}:{nkw}".encode()).decode()
-            up_writer.write(
-                f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\nProxy-Authorization: Basic {creds}\r\nProxy-Connection: keep-alive\r\n\r\n".encode("latin-1")
-            )
-            await up_writer.drain()
-            status = await asyncio.wait_for(up_reader.readline(), timeout=8.0)
-            while True:
-                h_ln = await asyncio.wait_for(up_reader.readline(), timeout=5.0)
-                if not h_ln or h_ln in (b"\r\n", b"\n"):
-                    break
+            try:
+                up_reader, up_writer = await asyncio.wait_for(
+                    asyncio.open_connection(nh, np, ssl=self.ssl_ctx, server_hostname=nh),
+                    timeout=8.0,
+                )
+                creds = base64.b64encode(f"{nu}:{nkw}".encode()).decode()
+                up_writer.write(
+                    f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\nProxy-Authorization: Basic {creds}\r\nProxy-Connection: keep-alive\r\n\r\n".encode("latin-1")
+                )
+                await up_writer.drain()
+                status = await asyncio.wait_for(up_reader.readline(), timeout=8.0)
+                while True:
+                    h_ln = await asyncio.wait_for(up_reader.readline(), timeout=5.0)
+                    if not h_ln or h_ln in (b"\r\n", b"\n"):
+                        break
+            except Exception:
+                if self.on_dead_cb:
+                    self.on_dead_cb(self.slot_id)
+                writer.write(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                await writer.drain()
+                return
+
             if b"200" not in status:
+                if self.on_dead_cb:
+                    self.on_dead_cb(self.slot_id)
                 writer.write(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
                 await writer.drain()
                 return
@@ -163,14 +175,20 @@ class LocalPortCluster:
         u, p = self.pool.get_credentials()
         for slot in self.pool.get_all_slots():
             sid = slot["slot_id"]
-            fw = _SlotForwarder(self.listen_host, slot["local_port"], self.ssl_ctx)
+            fw = _SlotForwarder(
+                sid,
+                self.listen_host,
+                slot["local_port"],
+                self.ssl_ctx,
+                on_dead_cb=getattr(self.pool, "report_dead_slot", None),
+            )
             fw.update_upstream(str(slot.get("proxy_hostname", "")), int(slot.get("proxy_port", 89) or 89), u, p)
             try:
                 await fw.start()
                 self._forwarders[sid] = fw
             except Exception as exc:
                 logger.warning("Khong mo duoc cong %d: %s", slot["local_port"], exc)
-                break
+                continue
         logger.info("Da mo %d cong proxy local", len(self._forwarders))
         while not self._stop_flag.is_set():
             await asyncio.sleep(0.5)

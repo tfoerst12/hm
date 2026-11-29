@@ -5,11 +5,12 @@
   "nord_username": "",
   "nord_password": "",
   "nord_base_port": 8001,
-  "nord_proxy_count": 300,
+  "nord_proxy_count": 100,
   "batch_rotate_seconds": 180,
+  "health_check_interval_seconds": 15,
   "nord_default_country": "US",
   "lease_ttl_seconds": 120,
-  "expose_local_ports": false,
+  "expose_local_ports": true,
   "manual_proxy_type": "static",
   "manual_proxies": []
 }

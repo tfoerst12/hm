@@ -173,10 +173,11 @@ class DockerProxyHandler(BaseHTTPRequestHandler):
                 raw_ids = [body.get("slot_id")]
             slot_ids = list(raw_ids or [])
             rotate = bool(body.get("rotate", True))
+            dead = bool(body.get("dead", False) or body.get("replace", False))
             if _active_mode() == "manual" and _MANUAL_POOL is not None:
                 res = _MANUAL_POOL.release_proxies(slot_ids=slot_ids, rotate=rotate)
             else:
-                res = pool.release_proxies(slot_ids=slot_ids, rotate=rotate)
+                res = pool.release_proxies(slot_ids=slot_ids, rotate=rotate, dead=dead)
             self._send_json(HTTPStatus.OK, {"success": True, **res})
         else:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
@@ -195,7 +196,7 @@ def main() -> None:
     )
     if str(_POOL.cfg.get("mode", "vpn") or "vpn").lower() == "manual" and _MANUAL_POOL.mode != "manual":
         _MANUAL_POOL.mode = "manual"
-    if bool(_POOL.cfg.get("expose_local_ports", False)):
+    if bool(_POOL.cfg.get("expose_local_ports", True)):
         _CLUSTER = LocalPortCluster(_POOL, listen_host=str(_POOL.cfg.get("listen_host", "0.0.0.0")))
         _CLUSTER.start()
 
