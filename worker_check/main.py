@@ -125,6 +125,8 @@ class WorkerCheckService:
         self._runner: Optional[HotmailRunner] = None
         self._worker_thread: Optional[threading.Thread] = None
         self._harvested_emails: Set[str] = set()
+        self._harvest_offsets: Dict[str, int] = {}
+        self._ok_lines_by_key: Dict[str, str] = {}
         self.worker_service_urls: List[str] = load_worker_service_urls()
         self.docker_manager_urls: List[str] = load_docker_manager_urls()
         self.proxy_server_urls: List[str] = load_proxy_server_urls()
@@ -303,7 +305,7 @@ class WorkerCheckService:
                     client_id=self._resolve_client_id(),
                     use_proxy=has_any_proxy,
                     headless=True,
-                    worker_rest_seconds=1,
+                    worker_rest_seconds=0,
                     timeout_seconds=max(5, int(timeout_seconds)),
                 )
 
@@ -338,6 +340,8 @@ class WorkerCheckService:
         logger.info("[Runner] %s", msg)
 
     def _clear_runner_output_dir(self) -> None:
+        self._harvest_offsets.clear()
+        self._ok_lines_by_key.clear()
         if os.path.exists(RUNNER_OUTPUT_DIR):
             for item in os.listdir(RUNNER_OUTPUT_DIR):
                 p = os.path.join(RUNNER_OUTPUT_DIR, item)
@@ -350,55 +354,70 @@ class WorkerCheckService:
                     pass
         os.makedirs(RUNNER_OUTPUT_DIR, exist_ok=True)
 
-    def _harvest_runner_outputs(self) -> None:
-        """Doc ngay ket qua tu runner_output va ghi xuong outbox ben vung (khop theo email:password)."""
+    def _read_appended_lines(self, fpath: str) -> List[str]:
+        """Chi doc phan byte moi ghi them tinh tu offset cu, giam tai CPU va I/O cho 512MB RAM."""
+        if not os.path.exists(fpath):
+            return []
+        try:
+            size = os.path.getsize(fpath)
+        except OSError:
+            return []
+        offset = self._harvest_offsets.get(fpath, 0)
+        if size <= offset:
+            return []
+        lines: List[str] = []
+        try:
+            with open(fpath, "rb") as f:
+                f.seek(offset)
+                chunk = f.read()
+            last_nl = chunk.rfind(b"\n")
+            if last_nl < 0:
+                return []
+            complete = chunk[:last_nl + 1]
+            self._harvest_offsets[fpath] = offset + len(complete)
+            for raw in complete.decode("utf-8", errors="replace").splitlines():
+                s = raw.strip()
+                if s:
+                    lines.append(s)
+        except Exception as exc:
+            logger.debug("Loi doc incremental %s: %s", fpath, exc)
+        return lines
+
+    def _harvest_runner_outputs(self) -> int:
+        """Doc tang dan ket qua moi tu runner_output va ghi xuong outbox ben vung (khop theo email:password)."""
         newly_confirmed: Set[str] = set()
 
         # Doc ok.txt truoc de uu tien lay dong day du Country + Payment + Orders
         ok_path = os.path.join(RUNNER_OUTPUT_DIR, "ok.txt")
-        ok_lines_by_key: Dict[str, str] = {}
-        if os.path.exists(ok_path):
-            try:
-                with open(ok_path, "r", encoding="utf-8", errors="replace") as f:
-                    for line in f:
-                        s = line.strip()
-                        key = extract_account_key(s)
-                        if key and len(s) > len(ok_lines_by_key.get(key, "")):
-                            ok_lines_by_key[key] = s
-            except Exception as exc:
-                logger.debug("Loi doc ok.txt: %s", exc)
+        for s in self._read_appended_lines(ok_path):
+            key = extract_account_key(s)
+            if key and len(s) > len(self._ok_lines_by_key.get(key, "")):
+                self._ok_lines_by_key[key] = s
 
         # 1. Thu hoach tokens.jsonl (uu tien cao nhat vi chua token de doc mail)
         tokens_path = os.path.join(RUNNER_OUTPUT_DIR, "tokens.jsonl")
         token_keys: Set[str] = set()
         ok_items: List[Dict[str, Any]] = []
-        if os.path.exists(tokens_path):
+        for s in self._read_appended_lines(tokens_path):
             try:
-                with open(tokens_path, "r", encoding="utf-8", errors="replace") as f:
-                    for line in f:
-                        s = line.strip()
-                        if not s:
-                            continue
-                        try:
-                            obj = json.loads(s)
-                        except Exception:
-                            continue
-                        raw_acc = obj.get("account", "") or obj.get("email", "")
-                        key = extract_account_key(raw_acc)
-                        if not key:
-                            continue
-                        token_keys.add(key)
-                        if key not in self._harvested_emails:
-                            if key in ok_lines_by_key and len(ok_lines_by_key[key]) > len(str(obj.get("account", ""))):
-                                obj["account"] = ok_lines_by_key[key]
-                            ok_items.append(obj)
-                            self._harvested_emails.add(key)
-                            newly_confirmed.add(key)
-            except Exception as exc:
-                logger.debug("Loi doc tokens.jsonl: %s", exc)
+                obj = json.loads(s)
+            except Exception:
+                continue
+            raw_acc = obj.get("account", "") or obj.get("email", "")
+            key = extract_account_key(raw_acc)
+            if not key:
+                continue
+            token_keys.add(key)
+            if key not in self._harvested_emails:
+                full_ok = self._ok_lines_by_key.get(key, "")
+                if full_ok and len(full_ok) > len(str(obj.get("account", ""))):
+                    obj["account"] = full_ok
+                ok_items.append(obj)
+                self._harvested_emails.add(key)
+                newly_confirmed.add(key)
 
         # 2. Thu hoach cac dong ok.txt chua co trong tokens.jsonl
-        for key, s in ok_lines_by_key.items():
+        for key, s in self._ok_lines_by_key.items():
             if key in self._harvested_emails or key in token_keys:
                 continue
             em = extract_email(s) or key
@@ -416,21 +435,14 @@ class WorkerCheckService:
         non_ok_records: List[Dict[str, str]] = []
         for category, fname in NON_OK_FILES.items():
             fpath = os.path.join(RUNNER_OUTPUT_DIR, fname)
-            if not os.path.exists(fpath):
-                continue
-            try:
-                with open(fpath, "r", encoding="utf-8", errors="replace") as f:
-                    for line in f:
-                        s = line.strip()
-                        key = extract_account_key(s)
-                        em = extract_email(s)
-                        if not key or key in self._harvested_emails:
-                            continue
-                        non_ok_records.append({"email": em or key, "category": category, "line": s})
-                        self._harvested_emails.add(key)
-                        newly_confirmed.add(key)
-            except Exception as exc:
-                logger.debug("Loi doc %s: %s", fname, exc)
+            for s in self._read_appended_lines(fpath):
+                key = extract_account_key(s)
+                em = extract_email(s)
+                if not key or key in self._harvested_emails:
+                    continue
+                non_ok_records.append({"email": em or key, "category": category, "line": s})
+                self._harvested_emails.add(key)
+                newly_confirmed.add(key)
 
         added_non = 0
         if non_ok_records:
@@ -444,6 +456,7 @@ class WorkerCheckService:
         if added_ok or added_non:
             # Danh thuc luong day ngay lap tuc de gui du lieu realtime
             self.pusher.notify()
+        return added_ok + added_non
 
     def _run_loop(self) -> None:
         try:
@@ -451,34 +464,40 @@ class WorkerCheckService:
                 self._runner.start()
                 last_progress_ts = time.time()
                 last_pending = self.outbox.counts().get("pending_accounts", 0)
+                last_count_check = last_progress_ts
                 empty_pending_since = 0.0
 
                 while self._runner.is_running() and not self.stop_event.is_set() and not self._task_stop_event.is_set():
-                    self._harvest_runner_outputs()
-                    self._runner._sync_process_records()
-                    if all(not p.is_alive() for p in self._runner._processes):
+                    harvested_now = self._harvest_runner_outputs()
+                    if not self._runner._inproc_mode:
+                        self._runner._sync_process_records()
+                    if not self._runner.has_alive_workers():
                         break
 
-                    cur_pending = self.outbox.counts().get("pending_accounts", 0)
                     now = time.time()
-                    if cur_pending != last_pending:
-                        last_pending = cur_pending
+                    if harvested_now > 0:
                         last_progress_ts = now
-                    if cur_pending == 0:
-                        if empty_pending_since == 0.0:
-                            empty_pending_since = now
-                        elif (now - empty_pending_since) >= 10.0:
-                            logger.warning("Pending da het nhung runner chua thoat, tu dong dung runner.")
-                            self._runner.request_stop()
-                            break
-                    else:
-                        empty_pending_since = 0.0
-                        if (now - last_progress_ts) >= STALL_TIMEOUT_SECONDS:
-                            logger.warning("Runner bi treo qua %.0fs khong co tien trien, tu dong dung de thu hoi.", STALL_TIMEOUT_SECONDS)
-                            self._runner.request_stop()
-                            break
+                    if harvested_now > 0 or (now - last_count_check) >= 2.0:
+                        last_count_check = now
+                        cur_pending = self.outbox.counts().get("pending_accounts", 0)
+                        if cur_pending != last_pending:
+                            last_pending = cur_pending
+                            last_progress_ts = now
+                        if cur_pending == 0:
+                            if empty_pending_since == 0.0:
+                                empty_pending_since = now
+                            elif (now - empty_pending_since) >= 10.0:
+                                logger.warning("Pending da het nhung runner chua thoat, tu dong dung runner.")
+                                self._runner.request_stop()
+                                break
+                        else:
+                            empty_pending_since = 0.0
+                            if (now - last_progress_ts) >= STALL_TIMEOUT_SECONDS:
+                                logger.warning("Runner bi treo qua %.0fs khong co tien trien, tu dong dung de thu hoi.", STALL_TIMEOUT_SECONDS)
+                                self._runner.request_stop()
+                                break
 
-                    time.sleep(0.3)
+                    time.sleep(0.8)
                 self._runner.wait()
 
             self._harvest_runner_outputs()

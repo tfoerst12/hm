@@ -8,13 +8,16 @@ Client giao tiep voi cum nhieu server docker_proxy va kiem tra proxy song truoc 
 from __future__ import annotations
 
 import base64
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import os
 import socket
 import ssl
 import threading
-from typing import Any, Dict, List, Optional
+import time
+from typing import Any, Deque, Dict, List, Optional
 import urllib.parse
 import urllib.request
 
@@ -116,7 +119,7 @@ def load_proxy_servers_from_disk(data_dir: str = "", config_dir: str = "") -> Li
 
 
 class DockerProxyClient:
-    """Quan ly cap phat va tra/doi IP xoay vong qua nhieu docker_proxy server."""
+    """Quan ly cap phat (prefetch theo lo) va tra/kiem tra proxy song nhanh qua cum docker_proxy."""
 
     def __init__(self, server_urls: List[str], worker_id: str = "worker_check") -> None:
         self.server_urls: List[str] = [
@@ -125,6 +128,10 @@ class DockerProxyClient:
         self.worker_id = worker_id or "worker_check"
         self._lock = threading.Lock()
         self._server_cursor = 0
+        self._prefetched: Deque[Dict[str, Any]] = deque()
+        self._alive_cache: Dict[str, float] = {}
+        self._dead_cache: Dict[str, float] = {}
+        self._release_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ProxyRelease")
 
     def has_servers(self) -> bool:
         return bool(self.server_urls)
@@ -144,60 +151,95 @@ class DockerProxyClient:
             logger.debug("Loi goi docker_proxy %s: %s", url, exc)
             return None
 
-    def _lease_raw_once(self) -> Optional[Dict[str, Any]]:
+    def _lease_raw_batch(self, count: int = 5) -> List[Dict[str, Any]]:
         if not self.server_urls:
-            return None
-        # Uu tien server chinh o vi tri dau danh sach de giu chia deu theo cum (vd 5 worker/server),
-        # chi failover sang cac server con lai neu server chinh loi hoac het slot.
+            return []
         ordered = list(self.server_urls)
+        need = max(1, int(count or 1))
+        now = time.monotonic()
 
         for srv_url in ordered:
             data = self._post_json(
                 f"{srv_url}/lease_proxies",
-                {"count": 1, "worker_id": self.worker_id},
+                {"count": need, "worker_id": self.worker_id},
                 timeout=10.0,
             )
             if not data or not isinstance(data.get("proxies"), list) or not data["proxies"]:
                 continue
-            slot = data["proxies"][0]
-            proxy_url = str(slot.get("proxy_url", "") or "").strip()
-            if not proxy_url:
-                u = str(data.get("nord_username", "") or "").strip()
-                p = str(data.get("nord_password", "") or "").strip()
-                host = str(slot.get("proxy_hostname", "") or "").strip()
-                port = int(slot.get("proxy_port", 89) or 89)
-                if host and u and p:
-                    proxy_url = f"https://{u}:{p}@{host}:{port}"
-            if not proxy_url:
-                continue
-            return {
-                "server_url": srv_url,
-                "slot_id": slot.get("slot_id"),
-                "proxy_url": proxy_url,
-                "station_ip": slot.get("station_ip", ""),
-            }
-        return None
+            u = str(data.get("nord_username", "") or "").strip()
+            p = str(data.get("nord_password", "") or "").strip()
+            batch: List[Dict[str, Any]] = []
+            for slot in data["proxies"]:
+                proxy_url = str(slot.get("proxy_url", "") or "").strip()
+                if not proxy_url:
+                    host = str(slot.get("proxy_hostname", "") or "").strip()
+                    port = int(slot.get("proxy_port", 89) or 89)
+                    if host and u and p:
+                        proxy_url = f"https://{u}:{p}@{host}:{port}"
+                if not proxy_url:
+                    continue
+                batch.append({
+                    "server_url": srv_url,
+                    "slot_id": slot.get("slot_id"),
+                    "proxy_url": proxy_url,
+                    "station_ip": slot.get("station_ip", ""),
+                    "fetched_at": now,
+                })
+            if batch:
+                return batch
+        return []
 
-    def lease_direct_proxy(self, max_verify_attempts: int = 8, probe_timeout: float = 5.0) -> Optional[Dict[str, Any]]:
-        """Xin proxy tu cum docker_proxy va bat buoc kiem tra con song moi giao cho worker check."""
+    def _lease_raw_once(self) -> Optional[Dict[str, Any]]:
+        now = time.monotonic()
+        with self._lock:
+            while self._prefetched:
+                item = self._prefetched.popleft()
+                if (now - float(item.get("fetched_at", 0.0))) < 60.0:
+                    return item
+        batch = self._lease_raw_batch(count=5)
+        if not batch:
+            return None
+        first = batch[0]
+        if len(batch) > 1:
+            with self._lock:
+                self._prefetched.extend(batch[1:])
+        return first
+
+    def lease_direct_proxy(self, max_verify_attempts: int = 8, probe_timeout: float = 2.5) -> Optional[Dict[str, Any]]:
+        """Xin proxy tu cum docker_proxy va kiem tra con song (co cache ngan han tranh cham)."""
         attempts = max(1, int(max_verify_attempts or 8))
         for _ in range(attempts):
             lease = self._lease_raw_once()
             if not lease:
                 return None
-            if probe_proxy_alive(lease["proxy_url"], timeout=probe_timeout):
+            purl = lease["proxy_url"]
+            now = time.monotonic()
+            with self._lock:
+                dead_ts = self._dead_cache.get(purl, 0.0)
+                alive_ts = self._alive_cache.get(purl, 0.0)
+            if dead_ts and (now - dead_ts) < 45.0:
+                self.release_direct_lease(lease, rotate=True)
+                continue
+            if alive_ts and (now - alive_ts) < 20.0:
                 return lease
-            # Proxy chet hoac 407 -> tra ve ngay de docker_proxy doi sang IP khac
+            if probe_proxy_alive(purl, timeout=probe_timeout):
+                with self._lock:
+                    self._alive_cache[purl] = time.monotonic()
+                return lease
+            with self._lock:
+                self._dead_cache[purl] = time.monotonic()
+                self._alive_cache.pop(purl, None)
             logger.debug("Proxy %s chet khi kiem tra, tra lai de doi IP khac", lease.get("station_ip") or lease["slot_id"])
             self.release_direct_lease(lease, rotate=True)
         return None
 
     def release_direct_lease(self, lease: Optional[Dict[str, Any]], rotate: bool = True) -> None:
-        """Tra lai slot proxy da su dung cho docker_proxy de doi sang IP moi."""
+        """Tra lai slot proxy bat dong bo de khong chan luong check tai khoan ke tiep."""
         if not lease or lease.get("slot_id") is None or not lease.get("server_url"):
             return
-        self._post_json(
-            f"{lease['server_url']}/release_proxy",
-            {"slot_ids": [lease["slot_id"]], "rotate": bool(rotate)},
-            timeout=8.0,
-        )
+        url = f"{lease['server_url']}/release_proxy"
+        payload = {"slot_ids": [lease["slot_id"]], "rotate": bool(rotate)}
+        try:
+            self._release_executor.submit(self._post_json, url, payload, 8.0)
+        except Exception:
+            self._post_json(url, payload, timeout=8.0)

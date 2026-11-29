@@ -57,10 +57,6 @@ def save_data(data: str, file_lock, data_file: str, log_queue=None):
         with open(data_file, "a", encoding="utf-8") as f:
             f.write(data + "\n")
             f.flush()
-            try:
-                os.fsync(f.fileno())
-            except Exception:
-                pass
         return True
 
 

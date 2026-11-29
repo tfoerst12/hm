@@ -70,6 +70,9 @@ class HotmailRunner:
         self._current_map = None
         self._stop_event = None
         self._processes = []
+        self._inproc_threads: list[threading.Thread] = []
+        self._inproc_stop_events: list[threading.Event] = []
+        self._inproc_mode = False
         self._running = False
 
         self._log_queue = None
@@ -88,6 +91,11 @@ class HotmailRunner:
     def is_running(self) -> bool:
         return self._running
 
+    def has_alive_workers(self) -> bool:
+        if self._inproc_mode:
+            return any(t.is_alive() for t in self._inproc_threads)
+        return any(p.is_alive() for p in self._processes)
+
     def start(self):
         if self._running:
             return
@@ -96,35 +104,69 @@ class HotmailRunner:
 
         os.makedirs(self.runtime_config.output_dir, exist_ok=True)
 
-        self._file_lock = self._mp_ctx.Lock()
-        self._manager = self._mp_ctx.Manager()
-        self._current_map = self._manager.dict()
-        self._stop_event = self._mp_ctx.Event()
-        self._stop_requested = False
-
-        self._log_queue = self._mp_ctx.Queue()
-        self._log_queue.cancel_join_thread()
-        self._log_thread_stop.clear()
-        self._log_thread = threading.Thread(target=self._drain_logs, daemon=True)
-        self._log_thread.start()
-
-        self._accounts_queue = self._mp_ctx.Queue()
-        self._accounts_queue.cancel_join_thread()
-
+        self._inproc_mode = (self.thread_count == 1)
+        self._inproc_threads = []
+        self._inproc_stop_events = []
         self._processes = []
         self._worker_records = {}
         self._next_worker_id = 1
         self._target_thread_count = self.thread_count
-        for _ in range(self.thread_count):
-            self._spawn_worker()
+        self._stop_requested = False
 
-        # Feed accounts from data/accounts.txt directly (no accounts_queue.txt file).
+        if self._inproc_mode:
+            # Chay truc tiep 10 thread trong cung tien trinh -> tiet kiem ~80-120MB RAM va loai bo do tre spawn cho 512MB container
+            self._file_lock = threading.RLock()
+            self._manager = None
+            self._current_map = {}
+            self._stop_event = threading.Event()
+            self._log_queue = queue.Queue()
+            self._accounts_queue = queue.Queue()
+        else:
+            self._file_lock = self._mp_ctx.Lock()
+            self._manager = self._mp_ctx.Manager()
+            self._current_map = self._manager.dict()
+            self._stop_event = self._mp_ctx.Event()
+            self._log_queue = self._mp_ctx.Queue()
+            self._log_queue.cancel_join_thread()
+            self._accounts_queue = self._mp_ctx.Queue()
+            self._accounts_queue.cancel_join_thread()
+
+        self._log_thread_stop.clear()
+        self._log_thread = threading.Thread(target=self._drain_logs, daemon=True)
+        self._log_thread.start()
+
+        # Nap truoc tai khoan vao hang doi truoc khi mo 10 luong de tranh tranh chap luc khoi dong
         accounts = self._load_accounts()
         for item in accounts:
             self._accounts_queue.put(item)
         total_worker_threads = self.thread_count * self.threads_per_process
         for _ in range(total_worker_threads):
             self._accounts_queue.put(None)
+
+        if self._inproc_mode:
+            ev = threading.Event()
+            self._inproc_stop_events.append(ev)
+            for t_idx in range(total_worker_threads):
+                tid = 100 + (t_idx + 1)
+                t = threading.Thread(
+                    target=worker_main,
+                    args=(
+                        tid,
+                        self._file_lock,
+                        self._stop_event,
+                        self._accounts_queue,
+                        self.runtime_config,
+                        self._log_queue,
+                        ev,
+                        self._current_map,
+                    ),
+                    daemon=True,
+                )
+                t.start()
+                self._inproc_threads.append(t)
+        else:
+            for _ in range(self.thread_count):
+                self._spawn_worker()
 
         self._running = True
         self._settings_thread_stop.clear()
@@ -165,8 +207,9 @@ class HotmailRunner:
             while True:
                 if self._stop_event.is_set():
                     break
-                self._sync_process_records()
-                if all(not p.is_alive() for p in self._processes):
+                if not self._inproc_mode:
+                    self._sync_process_records()
+                if not self.has_alive_workers():
                     break
                 time.sleep(0.5)
         finally:
@@ -378,39 +421,51 @@ class HotmailRunner:
                     ev.set()
                 except Exception:
                     pass
+        for ev in self._inproc_stop_events:
+            try:
+                ev.set()
+            except Exception:
+                pass
 
         # 3. Cho toi da 2.5s de worker tu thoat
         grace_seconds = 2.5 if self._stop_requested else 1.0
         deadline = time.monotonic() + grace_seconds
         while time.monotonic() < deadline:
-            if all(not p.is_alive() for p in self._processes):
+            if not self.has_alive_workers():
                 break
             time.sleep(0.1)
 
-        # 4. Terminate cac process con lai de giai phong ngay lap tuc
-        for proc in self._processes:
-            if proc.is_alive():
+        if self._inproc_mode:
+            for t in self._inproc_threads:
+                if t.is_alive():
+                    t.join(timeout=0.3)
+            self._inproc_threads = []
+            self._inproc_stop_events = []
+        else:
+            # 4. Terminate cac process con lai de giai phong ngay lap tuc
+            for proc in self._processes:
+                if proc.is_alive():
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+
+            kill_deadline = time.monotonic() + 1.5
+            while time.monotonic() < kill_deadline:
+                if all(not p.is_alive() for p in self._processes):
+                    break
+                time.sleep(0.05)
+
+            for proc in self._processes:
+                if proc.is_alive():
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
                 try:
-                    proc.terminate()
+                    proc.join(timeout=0.1)
                 except Exception:
                     pass
-
-        kill_deadline = time.monotonic() + 1.5
-        while time.monotonic() < kill_deadline:
-            if all(not p.is_alive() for p in self._processes):
-                break
-            time.sleep(0.05)
-
-        for proc in self._processes:
-            if proc.is_alive():
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-            try:
-                proc.join(timeout=0.1)
-            except Exception:
-                pass
 
         # 5. Luu tai khoan chua chay xong vao stop.txt
         if self._stop_requested:

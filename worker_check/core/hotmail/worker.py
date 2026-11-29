@@ -68,7 +68,17 @@ def _safe_int(value, default_value: int) -> int:
         return int(default_value)
 
 
+_LIVE_SETTINGS_LOCK = threading.Lock()
+_LIVE_SETTINGS_CACHE: tuple[float, tuple[int, int, bool]] | None = None
+
+
 def _load_live_runtime_values(runtime_config):
+    global _LIVE_SETTINGS_CACHE
+    now = time.monotonic()
+    with _LIVE_SETTINGS_LOCK:
+        if _LIVE_SETTINGS_CACHE is not None and (now - _LIVE_SETTINGS_CACHE[0]) < 5.0:
+            return _LIVE_SETTINGS_CACHE[1]
+
     try:
         settings = SettingsStore().load()
     except Exception:
@@ -83,7 +93,10 @@ def _load_live_runtime_values(runtime_config):
         _safe_int(settings.get("thread_rest", runtime_config.worker_rest_seconds), runtime_config.worker_rest_seconds),
     )
     use_proxy = bool(settings.get("use_proxy", runtime_config.use_proxy))
-    return timeout_seconds, rest_seconds, use_proxy
+    vals = (timeout_seconds, rest_seconds, use_proxy)
+    with _LIVE_SETTINGS_LOCK:
+        _LIVE_SETTINGS_CACHE = (now, vals)
+    return vals
 
 
 _WORKER_PROXY_INDEX = random.randint(0, 10000)
@@ -169,6 +182,9 @@ def _format_output_entry(account: str, status: str, message: str) -> str:
 
 
 def _remove_account_from_source(accounts_file: str, account_line: str, file_lock, log_queue, worker_id: int):
+    # current_batch.txt duoc WorkerCheckOutbox quan ly pending doc lap, tranh khoa toan cuc viet lai toan bo file moi tai khoan
+    if os.path.basename(str(accounts_file or "")) == "current_batch.txt":
+        return False
     try:
         if not accounts_file or not os.path.exists(accounts_file):
             return False
@@ -439,7 +455,7 @@ def authenticate_with_retry(
 
     base_attempts = attempts or [None]
     total_attempts = len(base_attempts)
-    max_help_us_retries = 3
+    max_help_us_retries = 1
     help_us_retries = 0
     max_network_retries = max(total_attempts, 4)
     network_retries = 0
@@ -488,7 +504,7 @@ def authenticate_with_retry(
         except Exception:
             pass
 
-        # Neu bi HelpUs va dang bat proxy -> doi IP moi va thu lai toi da 3 lan
+        # Neu bi HelpUs va dang bat proxy -> doi IP moi va thu lai 1 lan (tong cong toi da 2 lan)
         if status == LOGIN_HELP_US and proxy_enabled and help_us_retries < max_help_us_retries:
             help_us_retries += 1
             if not _rotate_login_proxy(proxy_client, lease_holder, base_attempts, idx, total_attempts, proxy):
@@ -1146,8 +1162,8 @@ def worker_main(
                 _clear_current()
                 continue
 
-            if not stop_event.is_set():
-                time.sleep(random.uniform(0.05, 0.25))
+            if rest_seconds > 0 and not stop_event.is_set():
+                time.sleep(random.uniform(0.01, 0.04))
 
             proxy_client = _get_shared_proxy_client() if use_proxy else None
             lease_holder = [None]
