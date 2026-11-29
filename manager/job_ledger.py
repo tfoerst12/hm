@@ -19,6 +19,13 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 logger = logging.getLogger("JobLedger")
 _EMAIL_RE = re.compile(r"([a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+)")
 
+RECHECK_CATEGORY_FILES: Tuple[Tuple[str, str, str], ...] = (
+    ("error", "error.txt", "Error"),
+    ("not_access_token", "not_access_token.txt", "Not Access Token"),
+    ("too_many_requests", "too_many_requests.txt", "Too Many Requests"),
+    ("help_us", "help_us.txt", "Help Us"),
+)
+
 
 def extract_email(raw: str) -> str:
     text = str(raw or "").strip()
@@ -110,7 +117,7 @@ class JobLedger:
         return k or em
 
     def enqueue_valid_accounts(self, accounts: List[str]) -> int:
-        """Them cac tai khoan valid vao so cai voi trang thai pending (trung ca email lan pass moi bo qua)."""
+        """Them cac tai khoan valid vao so cai voi trang thai pending (reset done neu check lai)."""
         added = 0
         with self._lock:
             for acc in accounts:
@@ -118,19 +125,33 @@ class JobLedger:
                 key = extract_account_key(clean)
                 if not key:
                     continue
-                if key in self.entries and self.entries[key].get("status") == "done":
+                if key in self.entries:
+                    if self.entries[key].get("status") == "done":
+                        self.entries[key]["account"] = clean
+                        self.entries[key]["status"] = "pending"
+                        self.entries[key]["worker"] = ""
+                        self.entries[key]["dispatched_at"] = 0.0
+                        added += 1
                     continue
-                if key not in self.entries:
-                    self.entries[key] = {
-                        "account": clean,
-                        "status": "pending",
-                        "worker": "",
-                        "dispatched_at": 0.0,
-                    }
-                    added += 1
+                self.entries[key] = {
+                    "account": clean,
+                    "status": "pending",
+                    "worker": "",
+                    "dispatched_at": 0.0,
+                }
+                added += 1
             if added:
                 self._save()
         return added
+
+    def get_unreturned_accounts(self) -> List[str]:
+        """Tra ve tat ca tai khoan da gui len he thong nhung chua co ket qua cuoi cung (status != done)."""
+        with self._lock:
+            return [
+                rec["account"]
+                for rec in self.entries.values()
+                if rec.get("status") != "done" and str(rec.get("account", "")).strip()
+            ]
 
     def get_pending_accounts(self) -> List[str]:
         with self._lock:
@@ -269,6 +290,84 @@ class JobLedger:
         with self._lock:
             self.entries = {k: v for k, v in self.entries.items() if v.get("status") != "done"}
             self._save()
+
+    def _find_recheck_day_dir(self, filenames: List[str]) -> Optional[str]:
+        today_dir = os.path.join(self.output_dir, datetime.now().strftime("%d%m%Y"))
+        for fname in filenames:
+            fpath = os.path.join(today_dir, fname)
+            if os.path.exists(fpath) and os.path.getsize(fpath) > 0:
+                return today_dir
+        if not os.path.exists(self.output_dir):
+            return None
+        dated_dirs: List[Tuple[datetime, str]] = []
+        for entry in os.listdir(self.output_dir):
+            full = os.path.join(self.output_dir, entry)
+            if not os.path.isdir(full) or len(entry) != 8 or not entry.isdigit():
+                continue
+            try:
+                dt = datetime.strptime(entry, "%d%m%Y")
+                dated_dirs.append((dt, full))
+            except ValueError:
+                continue
+        dated_dirs.sort(key=lambda item: item[0], reverse=True)
+        for _dt, folder in dated_dirs:
+            for fname in filenames:
+                fpath = os.path.join(folder, fname)
+                if os.path.exists(fpath) and os.path.getsize(fpath) > 0:
+                    return folder
+        return None
+
+    def collect_recheck_accounts(self, categories: List[str], *, remove_from_files: bool = True) -> List[str]:
+        """Lay danh sach email:password tu cac file non-OK da chon va xoa khoi file cu de check lai."""
+        selected = {str(c).strip() for c in (categories or []) if str(c).strip()}
+        cat_files = [fname for cat_id, fname, _lbl in RECHECK_CATEGORY_FILES if cat_id in selected]
+        if not cat_files:
+            return []
+
+        with self._lock:
+            day_dir = self._find_recheck_day_dir(cat_files)
+            if not day_dir:
+                return []
+
+            collected: List[str] = []
+            seen_keys: Set[str] = set()
+            for fname in cat_files:
+                fpath = os.path.join(day_dir, fname)
+                if not os.path.exists(fpath):
+                    continue
+                try:
+                    with open(fpath, "r", encoding="utf-8", errors="replace") as f:
+                        raw_lines = [ln.strip() for ln in f if ln.strip()]
+                except Exception:
+                    continue
+
+                kept_lines: List[str] = []
+                for ln in raw_lines:
+                    acc = ln.split(" | ", 1)[0].strip()
+                    key = extract_account_key(acc)
+                    if not key:
+                        kept_lines.append(ln)
+                        continue
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        collected.append(acc)
+                    if key in self.entries:
+                        self.entries[key]["status"] = "pending"
+                        self.entries[key]["worker"] = ""
+                        self.entries[key]["dispatched_at"] = 0.0
+
+                if remove_from_files:
+                    try:
+                        with open(fpath, "w", encoding="utf-8") as f:
+                            if kept_lines:
+                                f.write("\n".join(kept_lines) + "\n")
+                            f.flush()
+                    except Exception:
+                        pass
+
+            if collected:
+                self._save()
+            return collected
 
     @staticmethod
     def _append_unique_lines(path: str, new_lines: List[str]) -> None:

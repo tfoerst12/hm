@@ -145,15 +145,28 @@ def _save_json_list(path: str, urls: List[str]) -> None:
         json.dump([str(u).strip() for u in urls if str(u).strip()], f, indent=2, ensure_ascii=False)
 
 
+class _QuietHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+    def handle_error(self, request, client_address) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
+
+
 class DockerManagerHandler(BaseHTTPRequestHandler):
     def _send_json(self, code: int, data: Dict[str, Any]) -> None:
         raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
 
     def _read_json(self) -> Dict[str, Any]:
         try:
@@ -166,12 +179,15 @@ class DockerManagerHandler(BaseHTTPRequestHandler):
 
     def _send_html(self, html_text: str) -> None:
         raw = html_text.encode("utf-8")
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
 
     def do_GET(self) -> None:
         orch = _ORCH
@@ -227,8 +243,12 @@ class DockerManagerHandler(BaseHTTPRequestHandler):
                 batch_size=body.get("batch_size"),
                 nord_username=n_user or None,
                 nord_password=n_pass or None,
+                force_requeue=bool(body.get("force_requeue", False)),
             )
             self._send_json(HTTPStatus.OK, {"success": True, "queued": added, "stats": orch.ledger.get_stats()})
+        elif path == "/requeue_unreturned":
+            queued = orch.requeue_unreturned()
+            self._send_json(HTTPStatus.OK, {"success": True, "queued": queued, "stats": orch.ledger.get_stats()})
         elif path == "/config/nord":
             n_user = str(body.get("nord_username", "")).strip()
             n_pass = str(body.get("nord_password", "")).strip()
@@ -280,7 +300,7 @@ def _orchestrator_loop() -> None:
     while not _STOP_EVENT.is_set():
         try:
             if _ORCH is not None:
-                if _ORCH.ledger.has_active_work():
+                if _ORCH.ledger.has_active_work() or _ORCH.has_pending_service_outbox():
                     _ORCH.run_cycle()
                     last_status_check = time.time()
                     gc.collect()
@@ -288,6 +308,8 @@ def _orchestrator_loop() -> None:
                     continue
                 if (time.time() - last_status_check) >= 300.0:
                     _ORCH.refresh_all_statuses(timeout=12.0)
+                    if _ORCH.has_pending_service_outbox():
+                        _ORCH.pull_and_ack_all()
                     last_status_check = time.time()
                     gc.collect()
         except Exception as exc:
@@ -309,7 +331,7 @@ def main() -> None:
     threading.Thread(target=_orchestrator_loop, daemon=True).start()
 
     port = int(os.environ.get("PORT", 8080))
-    httpd = ThreadingHTTPServer(("0.0.0.0", port), DockerManagerHandler)
+    httpd = _QuietHTTPServer(("0.0.0.0", port), DockerManagerHandler)
     httpd.daemon_threads = True
 
     def _shutdown(signum, frame):

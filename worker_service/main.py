@@ -16,9 +16,11 @@ import signal
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Set
+from urllib.parse import parse_qs, urlparse
 
 import requests
 
@@ -27,7 +29,10 @@ if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
 from config import MAX_WORKERS
-from outbox import WorkerServiceStore, extract_email_from_row
+from mail_fetcher import MailFetcher
+from mail_store import MailArchiveStore
+from mail_webui import MAIL_WEBUI_HTML
+from outbox import WorkerServiceStore, extract_account_key_from_row, extract_email_from_row
 from service_detector import ServiceDetector
 
 logging.basicConfig(
@@ -68,7 +73,9 @@ def _load_docker_manager_urls() -> List[str]:
 class WorkerServiceDaemon:
     def __init__(self):
         self.store = WorkerServiceStore(DATA_DIR)
-        self.detector = ServiceDetector()
+        self.mail_store = MailArchiveStore(DATA_DIR)
+        self.mail_fetcher = MailFetcher()
+        self.detector = ServiceDetector(mail_fetcher=self.mail_fetcher)
         self.stop_event = threading.Event()
         self._push_event = threading.Event()
         self._push_lock = threading.Lock()
@@ -81,6 +88,7 @@ class WorkerServiceDaemon:
         # Phuc hoi cac token con dang do truoc khi sleep/restart
         unfinished = self.store.load_unfinished_tokens()
         for row in unfinished:
+            self._register_mail_account(row)
             self.task_queue.put(row)
         if unfinished:
             logger.info("Da phuc hoi %d token chua quet xong vao hang doi", len(unfinished))
@@ -108,6 +116,21 @@ class WorkerServiceDaemon:
                 except Exception:
                     pass
 
+    def _register_mail_account(self, row: Dict[str, Any]) -> str:
+        email = extract_email_from_row(row)
+        acct_key = extract_account_key_from_row(row) or email
+        if not acct_key or not email:
+            return ""
+        self.mail_store.upsert_account(
+            account_key=acct_key,
+            email=email,
+            account=str(row.get("account") or email).strip(),
+            access_token=str(row.get("access_token") or ""),
+            refresh_token=str(row.get("refresh_token") or ""),
+            client_id=str(row.get("client_id") or ""),
+        )
+        return acct_key
+
     def submit_tokens(self, items: List[Any], docker_manager_urls: Optional[List[str]] = None) -> int:
         if docker_manager_urls:
             self.set_docker_manager_urls(docker_manager_urls)
@@ -122,6 +145,9 @@ class WorkerServiceDaemon:
                         normalized.append(obj)
                 except Exception:
                     normalized.append({"account": it})
+
+        for row in normalized:
+            self._register_mail_account(row)
 
         accepted = self.store.add_pending_tokens(normalized)
         for row in accepted:
@@ -159,6 +185,7 @@ class WorkerServiceDaemon:
         email = extract_email_from_row(row)
         if not email:
             return
+        acct_key = self._register_mail_account(row) or email
 
         matched_services: List[str] = []
         access_token = str(row.get("access_token", "")).strip()
@@ -166,7 +193,7 @@ class WorkerServiceDaemon:
 
         if access_token or refresh_token:
             try:
-                detected = self.detector.detect_services(row)
+                detected = self.detector.detect_services(row, mail_store=self.mail_store, account_key=acct_key)
                 matched_services = sorted(list(detected))
             except Exception as exc:
                 logger.warning("Loi quet Graph API cho %s: %s", email, exc)
@@ -177,11 +204,57 @@ class WorkerServiceDaemon:
             services=matched_services,
             token_data=row,
         )
-        logger.info("Phan loai xong %s -> %s", email, matched_services if matched_services else ["Khong co dich vu"])
+        logger.info("Phan loai & tai mail xong %s -> %s", email, matched_services if matched_services else ["Khong co dich vu"])
         if record is not None:
             # Ghi file xong gui realtime ngay sang docker_manager, that bai thi luong du phong gui lai
-            if not self._push_records_to_docker_manager([record], timeout=5.0):
+            if not self._push_records_to_docker_manager([record], timeout=12.0):
                 self._push_event.set()
+
+    def check_token_for_account(self, account_key: str) -> Dict[str, Any]:
+        creds = self.mail_store.get_account_credentials(account_key)
+        if not creds:
+            return {"success": False, "error": "Không tìm thấy tài khoản"}
+        res = self.mail_fetcher.verify_or_refresh_token(creds)
+        status = "live" if res["alive"] else "dead"
+        err = "" if res["alive"] else str(res.get("error") or "Token hết hạn")
+        self.mail_store.update_account_token(
+            account_key,
+            access_token=res.get("access_token"),
+            refresh_token=res.get("refresh_token"),
+            token_status=status,
+            token_error=err,
+        )
+        return {"success": True, "account_key": account_key, "token_status": status, "error": err}
+
+    def check_all_tokens(self) -> Dict[str, int]:
+        accounts = self.mail_store.list_accounts()
+        live_cnt = 0
+        dead_cnt = 0
+        with ThreadPoolExecutor(max_workers=5) as ex:
+            for r in ex.map(lambda a: self.check_token_for_account(a["account_key"]), accounts):
+                if r.get("token_status") == "live":
+                    live_cnt += 1
+                else:
+                    dead_cnt += 1
+        return {"total": len(accounts), "live": live_cnt, "dead": dead_cnt}
+
+    def get_attachment_data(self, msg_uid: str, attachment_id: str) -> Optional[Dict[str, Any]]:
+        cached = self.mail_store.get_cached_attachment(msg_uid, attachment_id)
+        if not cached:
+            return None
+        if cached.get("bytes") is not None:
+            return cached
+        creds = self.mail_store.get_account_credentials(cached["account_key"])
+        if not creds:
+            return None
+        fetched = self.mail_fetcher.fetch_attachment_bytes(
+            creds,
+            cached["graph_id"],
+            attachment_id,
+            mail_store=self.mail_store,
+            account_key=cached["account_key"],
+        )
+        return fetched
 
     def _push_records_to_docker_manager(self, records: List[Dict[str, Any]], timeout: float = 10.0) -> bool:
         if not records:
@@ -241,15 +314,53 @@ class WorkerServiceDaemon:
         self.stop_event.set()
 
 
+class _QuietHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+    def handle_error(self, request, client_address) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
+
+
 class WorkerServiceHandler(BaseHTTPRequestHandler):
     def _send_json(self, code: int, data: Dict[str, Any]) -> None:
         raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+
+    def _send_html(self, html_text: str) -> None:
+        raw = html_text.encode("utf-8")
+        try:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+
+    def _send_bytes(self, content: bytes, content_type: str, filename: str) -> None:
+        safe_name = filename.replace('"', "").replace("\r", "").replace("\n", "") or "attachment.bin"
+        try:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", content_type or "application/octet-stream")
+            self.send_header("Content-Disposition", f'attachment; filename="{safe_name}"')
+            self.send_header("Content-Length", str(len(content)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(content)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
 
     def _read_json(self) -> Any:
         try:
@@ -260,23 +371,61 @@ class WorkerServiceHandler(BaseHTTPRequestHandler):
         except Exception:
             return {}
 
+    def _get_daemon(self) -> Optional[WorkerServiceDaemon]:
+        return getattr(self.server, "daemon", None) or _DAEMON
+
     def do_GET(self) -> None:
-        daemon = _DAEMON
-        path = self.path.split("?")[0].rstrip("/")
+        daemon = self._get_daemon()
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/")
+        qs = parse_qs(parsed.query)
+        q_first = lambda k, default="": str((qs.get(k) or [default])[0])
+
         if path in ("", "/health", "/status"):
             self._send_json(HTTPStatus.OK, daemon.get_status() if daemon else {"status": "booting"})
+        elif path == "/mail":
+            self._send_html(MAIL_WEBUI_HTML)
         elif path == "/pull_results":
             items = daemon.store.pull_classified(limit=500) if daemon else []
             self._send_json(HTTPStatus.OK, {"success": True, "items": items})
+        elif daemon is None:
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Server not ready"})
+        elif path == "/api/mail/accounts":
+            accounts = daemon.mail_store.list_accounts(q_first("q"))
+            self._send_json(HTTPStatus.OK, {"success": True, "accounts": accounts, "stats": daemon.mail_store.stats()})
+        elif path == "/api/mail/folders":
+            folders = daemon.mail_store.list_folders(q_first("account"))
+            self._send_json(HTTPStatus.OK, {"success": True, "folders": folders})
+        elif path == "/api/mail/messages":
+            limit = min(500, max(1, int(q_first("limit", "200") or "200")))
+            offset = max(0, int(q_first("offset", "0") or "0"))
+            msgs = daemon.mail_store.list_messages(q_first("account"), folder_id=q_first("folder"), limit=limit, offset=offset)
+            self._send_json(HTTPStatus.OK, {"success": True, "messages": msgs})
+        elif path == "/api/mail/message":
+            msg = daemon.mail_store.get_message(q_first("id"))
+            if msg is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"success": False, "error": "Không tìm thấy thư"})
+            else:
+                self._send_json(HTTPStatus.OK, {"success": True, "message": msg})
+        elif path == "/api/mail/search":
+            limit = min(300, max(1, int(q_first("limit", "150") or "150")))
+            msgs = daemon.mail_store.search_messages(q_first("q"), account_key=q_first("account"), limit=limit)
+            self._send_json(HTTPStatus.OK, {"success": True, "messages": msgs})
+        elif path == "/api/mail/attachment":
+            att = daemon.get_attachment_data(q_first("msg_id"), q_first("att_id"))
+            if not att or att.get("bytes") is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Không tải được tệp đính kèm"})
+            else:
+                self._send_bytes(att["bytes"], att["contentType"], att["name"])
         else:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
     def do_POST(self) -> None:
-        daemon = _DAEMON
+        daemon = self._get_daemon()
         if daemon is None:
             self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Server not ready"})
             return
-        path = self.path.split("?")[0].rstrip("/")
+        path = urlparse(self.path).path.rstrip("/")
         body = self._read_json()
 
         if path in ("/submit_tokens", "/check_services", "/tokens"):
@@ -298,6 +447,11 @@ class WorkerServiceHandler(BaseHTTPRequestHandler):
             ids = {str(x) for x in (body.get("ids", []) if isinstance(body, dict) else []) if x}
             removed = daemon.store.ack_classified(ids)
             self._send_json(HTTPStatus.OK, {"success": True, "removed": removed})
+        elif path == "/api/mail/check_token":
+            acct_key = str(body.get("account_key", "") if isinstance(body, dict) else "").strip()
+            self._send_json(HTTPStatus.OK, daemon.check_token_for_account(acct_key))
+        elif path == "/api/mail/check_all_tokens":
+            self._send_json(HTTPStatus.OK, {"success": True, **daemon.check_all_tokens()})
         else:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
@@ -309,7 +463,7 @@ def main() -> None:
     global _DAEMON
     _DAEMON = WorkerServiceDaemon()
     port = int(os.environ.get("PORT", 8080))
-    httpd = ThreadingHTTPServer(("0.0.0.0", port), WorkerServiceHandler)
+    httpd = _QuietHTTPServer(("0.0.0.0", port), WorkerServiceHandler)
     httpd.daemon_threads = True
 
     def _shutdown(signum, frame):

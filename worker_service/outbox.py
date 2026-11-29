@@ -109,7 +109,8 @@ class WorkerServiceStore:
             with open(self.pending_file, "a", encoding="utf-8") as f:
                 for row in items:
                     em = extract_account_key_from_row(row)
-                    if not em or em in self.seen_emails or em in self._pending_emails:
+                    # Chi chong trung voi cac muc dang cho quet hoac cho day, khong chan tai khoan da check lai tu phien truoc
+                    if not em or em in self._pending_emails or em in self._outbox_emails:
                         continue
                     f.write(json.dumps(row, ensure_ascii=False) + "\n")
                     self._pending_emails.add(em)
@@ -123,7 +124,7 @@ class WorkerServiceStore:
             rows = self._read_jsonl(self.pending_file)
             return [
                 r for r in rows
-                if extract_account_key_from_row(r) and extract_account_key_from_row(r) not in self.seen_emails
+                if extract_account_key_from_row(r) and extract_account_key_from_row(r) in self._pending_emails
             ]
 
     def mark_classified(self, email: str, account: str, services: List[str], token_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -165,7 +166,7 @@ class WorkerServiceStore:
         if not os.path.exists(self.pending_file):
             return
         rows = self._read_jsonl(self.pending_file)
-        kept = [r for r in rows if extract_account_key_from_row(r) not in self.seen_emails]
+        kept = [r for r in rows if extract_account_key_from_row(r) in self._pending_emails]
         if len(kept) != len(rows):
             self._write_jsonl(self.pending_file, kept)
 

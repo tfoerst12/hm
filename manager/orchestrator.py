@@ -16,7 +16,7 @@ from typing import Any, Callable, Dict, List, Optional
 import requests
 
 from config import load_docker_managers
-from job_ledger import JobLedger
+from job_ledger import JobLedger, extract_account_key
 
 logger = logging.getLogger("WindowsBridge")
 
@@ -166,6 +166,7 @@ class ManagerOrchestrator:
         clean = [str(a).strip() for a in accounts if str(a).strip()]
         if not clean:
             return 0
+        self.ledger.enqueue_valid_accounts(clean)
         with self._lock:
             existing = self._load_outbox()
             merged = list(dict.fromkeys(existing + clean))
@@ -174,7 +175,7 @@ class ManagerOrchestrator:
         self.flush_outbox_to_docker_manager()
         return len(clean)
 
-    def flush_outbox_to_docker_manager(self) -> int:
+    def flush_outbox_to_docker_manager(self, *, force_requeue: bool = False) -> int:
         with self._lock:
             pending = self._load_outbox()
             urls = list(self.docker_manager_urls)
@@ -189,6 +190,7 @@ class ManagerOrchestrator:
             "batch_size": self.batch_size,
             "nord_username": self.nord_username,
             "nord_password": self.nord_password,
+            "force_requeue": bool(force_requeue),
         }
         for url in urls:
             try:
@@ -202,8 +204,48 @@ class ManagerOrchestrator:
                 logger.warning("Loi gui data len Docker Manager %s: %s", url, exc)
         return 0
 
+    def resend_unreturned_accounts(self) -> int:
+        """Gui lai toan bo tai khoan da gui ma chua nhan duoc ket qua ve (cuc bo + tren Docker Manager)."""
+        local_pending = self._load_outbox()
+        unreturned = self.ledger.get_unreturned_accounts()
+        merged: List[str] = []
+        seen: set[str] = set()
+        for acc in local_pending + unreturned:
+            clean = str(acc or "").strip()
+            key = extract_account_key(clean) or clean.lower()
+            if not clean or key in seen:
+                continue
+            seen.add(key)
+            merged.append(clean)
+
+        if merged:
+            with self._lock:
+                self._save_outbox(merged)
+                self._was_working = True
+            self.flush_outbox_to_docker_manager(force_requeue=True)
+
+        remote_requeued = 0
+        with self._lock:
+            urls = list(self.docker_manager_urls)
+        for url in urls:
+            try:
+                resp = requests.post(f"{url}/requeue_unreturned", json={}, timeout=20.0)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    remote_requeued = max(remote_requeued, int(data.get("queued", 0) or 0))
+                    if remote_requeued > 0:
+                        with self._lock:
+                            self._was_working = True
+                    break
+            except Exception as exc:
+                logger.warning("Loi requeue tren Docker Manager %s: %s", url, exc)
+
+        return max(len(merged), remote_requeued)
+
     def has_active_work(self) -> bool:
         if self._load_outbox():
+            return True
+        if self.ledger.has_active_work():
             return True
         if self._last_summary.get("has_active_work"):
             return True

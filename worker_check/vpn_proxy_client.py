@@ -92,6 +92,12 @@ def probe_proxy_alive(proxy_url: str | None, timeout: float = 5.0) -> bool:
                     pass
 
 
+_DEAD_CACHE_TTL = 15.0
+_ALIVE_CACHE_TTL = 20.0
+_PREFETCH_TTL = 20.0
+_PREFETCH_BATCH_SIZE = 2
+
+
 def load_proxy_servers_from_disk(data_dir: str = "", config_dir: str = "") -> List[str]:
     urls: List[str] = []
     env_url = os.environ.get("DOCKER_PROXY_URL", "").strip()
@@ -151,7 +157,20 @@ class DockerProxyClient:
             logger.debug("Loi goi docker_proxy %s: %s", url, exc)
             return None
 
-    def _lease_raw_batch(self, count: int = 5) -> List[Dict[str, Any]]:
+    def mark_proxy_bad(self, proxy_url: str | None) -> None:
+        """Loai bo ngay proxy vua gap loi curl/TLS/407 khoi cache song va prefetch."""
+        purl = str(proxy_url or "").strip()
+        if not purl:
+            return
+        with self._lock:
+            self._alive_cache.pop(purl, None)
+            self._dead_cache[purl] = time.monotonic()
+            if self._prefetched:
+                self._prefetched = deque(
+                    item for item in self._prefetched if item.get("proxy_url") != purl
+                )
+
+    def _lease_raw_batch(self, count: int = _PREFETCH_BATCH_SIZE) -> List[Dict[str, Any]]:
         if not self.server_urls:
             return []
         ordered = list(self.server_urls)
@@ -194,9 +213,12 @@ class DockerProxyClient:
         with self._lock:
             while self._prefetched:
                 item = self._prefetched.popleft()
-                if (now - float(item.get("fetched_at", 0.0))) < 60.0:
+                if (now - float(item.get("fetched_at", 0.0))) < _PREFETCH_TTL:
+                    dead_ts = self._dead_cache.get(item["proxy_url"], 0.0)
+                    if dead_ts and (now - dead_ts) < _DEAD_CACHE_TTL:
+                        continue
                     return item
-        batch = self._lease_raw_batch(count=5)
+        batch = self._lease_raw_batch(count=_PREFETCH_BATCH_SIZE)
         if not batch:
             return None
         first = batch[0]
@@ -205,22 +227,28 @@ class DockerProxyClient:
                 self._prefetched.extend(batch[1:])
         return first
 
-    def lease_direct_proxy(self, max_verify_attempts: int = 8, probe_timeout: float = 2.5) -> Optional[Dict[str, Any]]:
+    def lease_direct_proxy(self, max_verify_attempts: int = 12, probe_timeout: float = 4.5) -> Optional[Dict[str, Any]]:
         """Xin proxy tu cum docker_proxy va kiem tra con song (co cache ngan han tranh cham)."""
-        attempts = max(1, int(max_verify_attempts or 8))
+        attempts = max(1, int(max_verify_attempts or 12))
         for _ in range(attempts):
             lease = self._lease_raw_once()
             if not lease:
-                return None
+                time.sleep(0.35)
+                lease = self._lease_raw_once()
+                if not lease:
+                    return None
             purl = lease["proxy_url"]
             now = time.monotonic()
             with self._lock:
                 dead_ts = self._dead_cache.get(purl, 0.0)
+                if dead_ts and (now - dead_ts) >= _DEAD_CACHE_TTL:
+                    self._dead_cache.pop(purl, None)
+                    dead_ts = 0.0
                 alive_ts = self._alive_cache.get(purl, 0.0)
-            if dead_ts and (now - dead_ts) < 45.0:
-                self.release_direct_lease(lease, rotate=True)
+            if dead_ts and (now - dead_ts) < _DEAD_CACHE_TTL:
+                self.release_direct_lease(lease, rotate=False)
                 continue
-            if alive_ts and (now - alive_ts) < 20.0:
+            if alive_ts and (now - alive_ts) < _ALIVE_CACHE_TTL:
                 return lease
             if probe_proxy_alive(purl, timeout=probe_timeout):
                 with self._lock:
@@ -230,7 +258,7 @@ class DockerProxyClient:
                 self._dead_cache[purl] = time.monotonic()
                 self._alive_cache.pop(purl, None)
             logger.debug("Proxy %s chet khi kiem tra, tra lai de doi IP khac", lease.get("station_ip") or lease["slot_id"])
-            self.release_direct_lease(lease, rotate=True)
+            self.release_direct_lease(lease, rotate=False)
         return None
 
     def release_direct_lease(self, lease: Optional[Dict[str, Any]], rotate: bool = True) -> None:

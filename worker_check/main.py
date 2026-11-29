@@ -47,7 +47,7 @@ PROXY_SERVERS_FILE = os.path.join(CONFIG_DIR, "proxy_servers.json")
 FIXED_PROCESS_COUNT = 1
 FIXED_THREADS_PER_PROCESS = 10
 FIXED_REPORTED_THREADS = 10
-STALL_TIMEOUT_SECONDS = 120.0
+STALL_TIMEOUT_SECONDS = 180.0
 
 NON_OK_FILES = {
     "wrong_pass": "wrong_pass.txt",
@@ -127,6 +127,7 @@ class WorkerCheckService:
         self._harvested_emails: Set[str] = set()
         self._harvest_offsets: Dict[str, int] = {}
         self._ok_lines_by_key: Dict[str, str] = {}
+        self._ok_seen_at: Dict[str, float] = {}
         self.worker_service_urls: List[str] = load_worker_service_urls()
         self.docker_manager_urls: List[str] = load_docker_manager_urls()
         self.proxy_server_urls: List[str] = load_proxy_server_urls()
@@ -342,6 +343,7 @@ class WorkerCheckService:
     def _clear_runner_output_dir(self) -> None:
         self._harvest_offsets.clear()
         self._ok_lines_by_key.clear()
+        self._ok_seen_at.clear()
         if os.path.exists(RUNNER_OUTPUT_DIR):
             for item in os.listdir(RUNNER_OUTPUT_DIR):
                 p = os.path.join(RUNNER_OUTPUT_DIR, item)
@@ -383,9 +385,10 @@ class WorkerCheckService:
             logger.debug("Loi doc incremental %s: %s", fpath, exc)
         return lines
 
-    def _harvest_runner_outputs(self) -> int:
+    def _harvest_runner_outputs(self, *, final_flush: bool = False) -> int:
         """Doc tang dan ket qua moi tu runner_output va ghi xuong outbox ben vung (khop theo email:password)."""
         newly_confirmed: Set[str] = set()
+        now_ts = time.monotonic()
 
         # Doc ok.txt truoc de uu tien lay dong day du Country + Payment + Orders
         ok_path = os.path.join(RUNNER_OUTPUT_DIR, "ok.txt")
@@ -393,6 +396,7 @@ class WorkerCheckService:
             key = extract_account_key(s)
             if key and len(s) > len(self._ok_lines_by_key.get(key, "")):
                 self._ok_lines_by_key[key] = s
+                self._ok_seen_at.setdefault(key, now_ts)
 
         # 1. Thu hoach tokens.jsonl (uu tien cao nhat vi chua token de doc mail)
         tokens_path = os.path.join(RUNNER_OUTPUT_DIR, "tokens.jsonl")
@@ -416,9 +420,11 @@ class WorkerCheckService:
                 self._harvested_emails.add(key)
                 newly_confirmed.add(key)
 
-        # 2. Thu hoach cac dong ok.txt chua co trong tokens.jsonl
+        # 2. Thu hoach cac dong ok.txt chua co trong tokens.jsonl (doi nhip ngan 2s de tokens.jsonl kip ghi xong truoc)
         for key, s in self._ok_lines_by_key.items():
             if key in self._harvested_emails or key in token_keys:
+                continue
+            if not final_flush and (now_ts - self._ok_seen_at.get(key, now_ts)) < 2.0:
                 continue
             em = extract_email(s) or key
             ok_items.append({"account": s, "email": em})
@@ -500,7 +506,7 @@ class WorkerCheckService:
                     time.sleep(0.8)
                 self._runner.wait()
 
-            self._harvest_runner_outputs()
+            self._harvest_runner_outputs(final_flush=True)
             with self._lock:
                 if self._task_stop_event.is_set():
                     self._state = "stopped"
@@ -536,7 +542,10 @@ class WorkerCheckService:
                 self._runner.request_stop()
             except Exception:
                 pass
-        self._harvest_runner_outputs()
+        wt = self._worker_thread
+        if wt is not None and wt.is_alive() and wt is not threading.current_thread():
+            wt.join(timeout=3.5)
+        self._harvest_runner_outputs(final_flush=True)
         if not shutdown_server:
             # Xoa pending cuc bo khi nhan lenh /stop de docker_manager thu hoi va chia sang node khac
             remaining = self.outbox.load_pending_accounts()
@@ -547,15 +556,28 @@ class WorkerCheckService:
             self._state = "stopped"
 
 
+class _QuietHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+    def handle_error(self, request, client_address) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
+
+
 class WorkerCheckHandler(BaseHTTPRequestHandler):
     def _send_json(self, code: int, data: Dict[str, Any]) -> None:
         raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
 
     def _read_json(self) -> Dict[str, Any]:
         try:
@@ -622,7 +644,7 @@ def main() -> None:
     global _SERVICE_INSTANCE
     _SERVICE_INSTANCE = WorkerCheckService()
     port = int(os.environ.get("PORT", 8080))
-    httpd = ThreadingHTTPServer(("0.0.0.0", port), WorkerCheckHandler)
+    httpd = _QuietHTTPServer(("0.0.0.0", port), WorkerCheckHandler)
     httpd.daemon_threads = True
 
     def _shutdown(signum, frame):

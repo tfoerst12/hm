@@ -239,6 +239,7 @@ class DockerManagerOrchestrator:
         batch_size: Optional[int] = None,
         nord_username: Optional[str] = None,
         nord_password: Optional[str] = None,
+        force_requeue: bool = False,
     ) -> int:
         if proxies is not None:
             self.proxies = [str(p).strip() for p in proxies if str(p).strip()]
@@ -253,7 +254,14 @@ class DockerManagerOrchestrator:
                 nord_username if nord_username is not None else self.nord_username,
                 nord_password if nord_password is not None else self.nord_password,
             )
-        return self.ledger.enqueue_accounts(accounts)
+        return self.ledger.enqueue_accounts(accounts, force_requeue=force_requeue)
+
+    def requeue_unreturned(self) -> int:
+        count = self.ledger.requeue_unreturned()
+        if count > 0:
+            self.refresh_all_statuses(timeout=12.0)
+            self.dispatch_evenly()
+        return count
 
     def _ping_node(
         self,
@@ -575,7 +583,7 @@ class DockerManagerOrchestrator:
                 dead = True
             elif node.is_online and node.state == "running":
                 ref_ts = node.last_progress_at or node.dispatched_at
-                if ref_ts > 0 and (time.time() - ref_ts) > 120.0:
+                if ref_ts > 0 and (time.time() - ref_ts) > 210.0:
                     dead = True
                     try:
                         requests.post(f"{node.url}/stop", timeout=6.0)
@@ -583,11 +591,17 @@ class DockerManagerOrchestrator:
                         pass
                     node.state = "stopped"
                     node.cooldown_until = time.time() + 15.0
-                    logger.warning("Worker %s bi treo RUNNING qua 120s khong tien trien, gui lenh /stop va thu hoi.", node.url)
+                    logger.warning("Worker %s bi treo RUNNING qua 210s khong tien trien, gui lenh /stop va thu hoi.", node.url)
             elif node.is_online and node.state in ("idle", "completed", "stopped"):
                 out_pending = int(node.outbox_counts.get("pending_accounts", 0))
+                out_ok = int(node.outbox_counts.get("outbox_ok", node.outbox_counts.get("outbox_ok_tokens", 0)))
                 out_non_ok = int(node.outbox_counts.get("outbox_non_ok", 0))
-                if out_pending == 0 and out_non_ok == 0 and node.dispatched_at > 0 and (time.time() - node.dispatched_at) > 45.0:
+                svc_busy = any(
+                    s.is_online and (s.state == "running" or s.active_threads > 0 or int(s.outbox_counts.get("pending_tokens", 0) or 0) > 0)
+                    for s in self.service_nodes.values()
+                )
+                grace_seconds = 600.0 if (node.state == "completed" and (svc_busy or out_ok > 0)) else 45.0
+                if out_pending == 0 and out_ok == 0 and out_non_ok == 0 and node.dispatched_at > 0 and (time.time() - node.dispatched_at) > grace_seconds:
                     dead = True
 
             if dead:
@@ -600,8 +614,15 @@ class DockerManagerOrchestrator:
                     logger.warning("Thu hoi %d tai khoan tu %s do het luu luong/treo/gian doan.", cnt, node.url)
         return reclaimed_total
 
+    def has_pending_service_outbox(self) -> bool:
+        with self._lock:
+            return any(
+                int(s.outbox_counts.get("outbox_classified", 0) or 0) > 0
+                for s in self.service_nodes.values()
+            )
+
     def run_cycle(self) -> None:
-        if not self.ledger.has_active_work():
+        if not self.ledger.has_active_work() and not self.has_pending_service_outbox():
             return
         with ThreadPoolExecutor(max_workers=3) as ex:
             futures = [
@@ -612,8 +633,9 @@ class DockerManagerOrchestrator:
             for f in futures:
                 f.result()
         self.pull_and_ack_all()
-        self.check_reclaim_dead_workers()
-        self.dispatch_evenly()
+        if self.ledger.has_active_work():
+            self.check_reclaim_dead_workers()
+            self.dispatch_evenly()
 
     def get_summary(self) -> Dict[str, Any]:
         stats = self.ledger.get_stats()

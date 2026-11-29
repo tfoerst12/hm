@@ -17,37 +17,22 @@ import logging
 import os
 import re
 import sys
-import threading
-import time
 from typing import Any, Dict, List, Optional, Set
-import requests
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
 try:
-    from .config import (
-        MAIL_FOLDERS,
-        MAX_PAGES_PER_FOLDER,
-        PAGE_SIZE,
-        REQUEST_TIMEOUT,
-        SERVICES_DEFINITIONS,
-    )
+    from .config import REQUEST_TIMEOUT, SERVICES_DEFINITIONS
+    from .mail_fetcher import MailFetcher
+    from .mail_store import MailArchiveStore
 except ImportError:
-    from config import (
-        MAIL_FOLDERS,
-        MAX_PAGES_PER_FOLDER,
-        PAGE_SIZE,
-        REQUEST_TIMEOUT,
-        SERVICES_DEFINITIONS,
-    )
+    from config import REQUEST_TIMEOUT, SERVICES_DEFINITIONS
+    from mail_fetcher import MailFetcher
+    from mail_store import MailArchiveStore
 
 logger = logging.getLogger("ServiceDetector")
-
-MICROSOFT_CONSUMERS_TOKEN_URL = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
-MICROSOFT_COMMON_TOKEN_URL = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
-GRAPH_API_BASE = "https://graph.microsoft.com/v1.0/me"
 
 # Danh sach tien to dia chi email mang tinh chat nghiep vu tai khoan cua he thong
 TRANSACTIONAL_PREFIXES: Set[str] = {
@@ -137,9 +122,9 @@ INVITE_PATTERNS: List[re.Pattern] = [
 
 
 class ServiceDetector:
-    def __init__(self, timeout: Optional[float] = None):
+    def __init__(self, timeout: Optional[float] = None, mail_fetcher: Optional[MailFetcher] = None):
         self.timeout = timeout or REQUEST_TIMEOUT
-        self._local = threading.local()
+        self.fetcher = mail_fetcher or MailFetcher(timeout=self.timeout)
         self.compiled_service_keywords: Dict[str, List[re.Pattern]] = {}
         self._service_domains: Dict[str, List[str]] = {}
         for service_name, rules in SERVICES_DEFINITIONS.items():
@@ -149,194 +134,6 @@ class ServiceDetector:
                 p = re.compile(rf"\b{re.escape(kw.lower())}\b", re.IGNORECASE)
                 patterns.append(p)
             self.compiled_service_keywords[service_name] = patterns
-
-    def _get_session(self) -> requests.Session:
-        sess = getattr(self._local, "session", None)
-        if sess is None:
-            sess = requests.Session()
-            self._local.session = sess
-        return sess
-
-    def refresh_access_token(
-        self, refresh_token: str, client_id: str
-    ) -> Optional[str]:
-        """Lay access token moi tu refresh token (chuan non_key: thu consumers/.default roi common)."""
-        if not refresh_token or not client_id:
-            return None
-
-        attempts = (
-            (MICROSOFT_CONSUMERS_TOKEN_URL, "https://graph.microsoft.com/.default"),
-            (
-                MICROSOFT_COMMON_TOKEN_URL,
-                "openid profile offline_access https://graph.microsoft.com/Mail.Read https://graph.microsoft.com/Files.Read User.Read",
-            ),
-        )
-        sess = self._get_session()
-        for token_url, scope in attempts:
-            payload = {
-                "client_id": client_id.strip(),
-                "grant_type": "refresh_token",
-                "refresh_token": refresh_token.strip(),
-                "scope": scope,
-            }
-            resp = None
-            try:
-                resp = sess.post(token_url, data=payload, timeout=self.timeout)
-                if resp.status_code == 200:
-                    tok = resp.json().get("access_token")
-                    if tok:
-                        return tok
-            except Exception as exc:
-                logger.debug(f"Loi refresh token Microsoft ({token_url}): {exc}")
-            finally:
-                if resp is not None:
-                    try:
-                        resp.close()
-                    except Exception:
-                        pass
-        return None
-
-    def get_valid_token(self, account_data: Dict[str, Any]) -> Optional[str]:
-        """Kiem tra va lay access token hop le cua tai khoan."""
-        access_token = account_data.get("access_token")
-        refresh_token = account_data.get("refresh_token")
-        client_id = account_data.get("client_id")
-
-        if access_token:
-            headers = {"Authorization": f"Bearer {access_token}"}
-            resp = None
-            try:
-                resp = self._get_session().get(GRAPH_API_BASE, headers=headers, timeout=self.timeout)
-                if resp.status_code == 200:
-                    return access_token
-            except Exception:
-                pass
-            finally:
-                if resp is not None:
-                    try:
-                        resp.close()
-                    except Exception:
-                        pass
-
-        if refresh_token and client_id:
-            new_token = self.refresh_access_token(refresh_token, client_id)
-            if new_token:
-                account_data["access_token"] = new_token
-                return new_token
-
-        return None
-
-    def _fetch_folder_batch(self, access_token: str, url: str) -> List[Dict[str, Any]]:
-        """Lay danh sach folder tu Graph API (bao gom includeHiddenFolders=true theo nhanh non_key)."""
-        headers = {"Authorization": f"Bearer {access_token}"}
-        params: Optional[Dict[str, Any]] = {"$top": 200, "includeHiddenFolders": "true"}
-        folders: List[Dict[str, Any]] = []
-        next_url: Optional[str] = url
-        sess = self._get_session()
-
-        while next_url:
-            resp = None
-            try:
-                resp = sess.get(next_url, headers=headers, params=params, timeout=self.timeout)
-                if resp.status_code != 200:
-                    break
-                data = resp.json()
-                for folder in data.get("value", []):
-                    if isinstance(folder, dict):
-                        folders.append(folder)
-                next_url = data.get("@odata.nextLink")
-                params = None
-            except Exception:
-                break
-            finally:
-                if resp is not None:
-                    try:
-                        resp.close()
-                    except Exception:
-                        pass
-        return folders
-
-    def _get_folder_metadata(
-        self, access_token: str, folder_key: str, fallback_name: str
-    ) -> Optional[Dict[str, Any]]:
-        """Tra cuu metadata cua 1 well-known folder khi mailFolders khong tra ve danh sach."""
-        headers = {"Authorization": f"Bearer {access_token}"}
-        url = f"{GRAPH_API_BASE}/mailFolders/{folder_key}"
-        params = {
-            "$select": "id,displayName,wellKnownName,totalItemCount,childFolderCount",
-            "includeHiddenFolders": "true",
-        }
-        resp = None
-        try:
-            resp = self._get_session().get(url, headers=headers, params=params, timeout=self.timeout)
-            if resp.status_code != 200:
-                return None
-            data = resp.json()
-            if isinstance(data, dict):
-                if not str(data.get("displayName", "")).strip():
-                    data["displayName"] = fallback_name
-                return data
-        except Exception:
-            return None
-        finally:
-            if resp is not None:
-                try:
-                    resp.close()
-                except Exception:
-                    pass
-        return None
-
-    def _load_all_mail_folders(self, access_token: str) -> List[tuple[str, str]]:
-        """
-        Kham pha toan bo mail folders (ke ca childFolders va hidden folders) theo logic GetMail nhanh non_key.
-        Sap xep uu tien inbox -> junkemail -> archive -> sentitems -> drafts -> custom -> deleteditems.
-        """
-        priority_map = {
-            "inbox": 0,
-            "junkemail": 1,
-            "archive": 2,
-            "sentitems": 3,
-            "drafts": 4,
-            "deleteditems": 6,
-        }
-        seen: Set[str] = set()
-        ordered: List[tuple[str, str, int, int]] = []
-        queue: List[str] = [f"{GRAPH_API_BASE}/mailFolders"]
-
-        while queue:
-            url = queue.pop(0)
-            for folder in self._fetch_folder_batch(access_token, url):
-                folder_id = str(folder.get("id", "")).strip()
-                if not folder_id or folder_id in seen:
-                    continue
-                seen.add(folder_id)
-
-                display_name = str(
-                    folder.get("displayName") or folder.get("wellKnownName") or folder_id
-                ).strip()
-                well_known = str(folder.get("wellKnownName") or "").strip().lower()
-                priority = priority_map.get(well_known, 5)
-                total_items = int(folder.get("totalItemCount", 0) or 0)
-                ordered.append((folder_id, display_name, priority, total_items))
-
-                if int(folder.get("childFolderCount", 0) or 0) > 0:
-                    queue.append(f"{GRAPH_API_BASE}/mailFolders/{folder_id}/childFolders")
-
-        if not ordered:
-            for folder_key, fallback_name in MAIL_FOLDERS:
-                meta = self._get_folder_metadata(access_token, folder_key, fallback_name)
-                if not meta:
-                    continue
-                folder_id = str(meta.get("id", "")).strip()
-                if not folder_id or folder_id in seen:
-                    continue
-                seen.add(folder_id)
-                display_name = str(meta.get("displayName") or fallback_name or folder_id).strip()
-                total_items = int(meta.get("totalItemCount", 0) or 0)
-                ordered.append((folder_id, display_name, priority_map.get(folder_key, 5), total_items))
-
-        ordered.sort(key=lambda item: (item[2], -item[3], item[1].lower()))
-        return [(fid, name) for fid, name, _p, _cnt in ordered]
 
     @staticmethod
     def _extract_host(email_addr: str) -> str:
@@ -431,137 +228,42 @@ class ServiceDetector:
             if is_trans_sender or has_evidence:
                 matched_services.add(service_name)
 
-    def _scan_messages_url(
+    def detect_services(
         self,
-        initial_url: str,
-        token: str,
         account_data: Dict[str, Any],
-        account_name: str,
-        label: str,
-        matched_services: Set[str],
-        total_services_count: int,
-    ) -> tuple[str, int]:
-        """Quet phan trang 1 endpoint Graph messages va cap nhat token neu gap 401."""
-        url: Optional[str] = initial_url
-        page = 0
-        scanned = 0
-        sess = self._get_session()
-
-        while url and page < MAX_PAGES_PER_FOLDER:
-            if len(matched_services) >= total_services_count:
-                break
-            page += 1
-            headers = {"Authorization": f"Bearer {token}"}
-            resp = None
-            try:
-                resp = sess.get(url, headers=headers, timeout=self.timeout)
-                if resp.status_code == 401:
-                    resp.close()
-                    refresh_token = account_data.get("refresh_token")
-                    client_id = account_data.get("client_id")
-                    if refresh_token and client_id:
-                        new_tok = self.refresh_access_token(refresh_token, client_id)
-                        if new_tok:
-                            token = new_tok
-                            account_data["access_token"] = token
-                            headers = {"Authorization": f"Bearer {token}"}
-                            resp = sess.get(url, headers=headers, timeout=self.timeout)
-                elif resp.status_code == 429:
-                    resp.close()
-                    time.sleep(2.0)
-                    resp = sess.get(url, headers=headers, timeout=self.timeout)
-
-                if resp.status_code != 200:
-                    break
-
-                data = resp.json()
-                resp.close()
-                resp = None
-
-                items = data.get("value", [])
-                if not items:
-                    del data
-                    break
-
-                scanned += len(items)
-                for item in items:
-                    self._check_message_against_services(item, matched_services)
-                    if len(matched_services) >= total_services_count:
-                        break
-
-                next_url = data.get("@odata.nextLink")
-                del items, data
-                url = next_url
-            except Exception as exc:
-                logger.debug(f"Loi quet {label} trang {page} tai {account_name}: {exc}")
-                break
-            finally:
-                if resp is not None:
-                    try:
-                        resp.close()
-                    except Exception:
-                        pass
-
-        return token, scanned
-
-    def detect_services(self, account_data: Dict[str, Any]) -> Set[str]:
+        mail_store: Optional[MailArchiveStore] = None,
+        account_key: str = "",
+    ) -> Set[str]:
         """
-        Quet toan dien tat ca thu trong hop thu Hotmail theo logic GetMail (nhanh non_key):
-        Kham pha toan bo mailFolders + childFolders (includeHiddenFolders=true),
-        fallback sang /me/messages neu can, va xac thuc 2 lop cho 26 dich vu.
+        Tải toàn bộ thư mục + nội dung thư đầy đủ về MailArchiveStore (nếu truyền vào)
+        và quét xác thực 2 lớp cho 26 dịch vụ trong cùng một lượt gọi Graph API.
         """
         matched_services: Set[str] = set()
         total_services_count = len(SERVICES_DEFINITIONS)
 
-        token = self.get_valid_token(account_data)
-        if not token:
-            logger.debug(f"Khong lay duoc token hop le cho {account_data.get('account')}")
-            return matched_services
+        def _on_msg(item: Dict[str, Any]) -> None:
+            if len(matched_services) < total_services_count:
+                self._check_message_against_services(item, matched_services)
 
-        raw_account = str(account_data.get("account", ""))
-        account_name = raw_account.split(":")[0] if ":" in raw_account else raw_account
-
-        select_fields = "id,from,sender,subject,receivedDateTime,bodyPreview,parentFolderId"
-        folder_targets = self._load_all_mail_folders(token)
-        total_scanned_messages = 0
-
-        for folder_id, folder_name in folder_targets:
-            if len(matched_services) >= total_services_count:
-                break
-            initial_url = (
-                f"{GRAPH_API_BASE}/mailFolders/{folder_id}/messages?"
-                f"$top={PAGE_SIZE}&$select={select_fields}&$orderby=receivedDateTime desc"
+        acct_k = account_key or str(account_data.get("account") or account_data.get("email") or "").strip().lower()
+        res = self.fetcher.download_full_mailbox(
+            account_key=acct_k,
+            account_data=account_data,
+            mail_store=mail_store,
+            on_message_cb=_on_msg,
+        )
+        services_sorted = sorted(matched_services)
+        if mail_store is not None and acct_k:
+            mail_store.finalize_account_download(
+                account_key=acct_k,
+                services=services_sorted,
+                token_status="live" if res.get("alive") else "dead",
+                token_error=str(res.get("error") or ""),
             )
-            token, scanned = self._scan_messages_url(
-                initial_url,
-                token,
-                account_data,
-                account_name,
-                folder_name,
-                matched_services,
-                total_services_count,
-            )
-            total_scanned_messages += scanned
-
-        # Fallback mailbox-wide /me/messages giong non_key khi khong liet ke duoc folder hoac chua doc duoc thu nao
-        if (not folder_targets or total_scanned_messages == 0) and len(matched_services) < total_services_count:
-            mailbox_url = (
-                f"{GRAPH_API_BASE}/messages?"
-                f"$top={PAGE_SIZE}&$select={select_fields}&$orderby=receivedDateTime desc"
-            )
-            token, scanned = self._scan_messages_url(
-                mailbox_url,
-                token,
-                account_data,
-                account_name,
-                "mailbox",
-                matched_services,
-                total_services_count,
-            )
-            total_scanned_messages += scanned
-
         logger.debug(
-            f"Tai khoan {account_name}: Da quet tong cong {total_scanned_messages} thu, "
-            f"phat hien {len(matched_services)} dich vu"
+            "Tai khoan %s: tai %d thu, phat hien %d dich vu",
+            acct_k,
+            int(res.get("downloaded", 0) or 0),
+            len(matched_services),
         )
         return matched_services

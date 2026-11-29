@@ -13,6 +13,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   h1 { font-size: 20px; margin: 0; }
   button { background: #0066cc; color: #fff; border: 0; padding: 8px 14px; border-radius: 4px; cursor: pointer; font-weight: bold; }
   button:disabled { opacity: 0.6; cursor: default; }
+  .btn-mail { display: inline-block; background: #0f6cbd; color: #fff; text-decoration: none; padding: 5px 10px; border-radius: 4px; font-size: 12px; font-weight: bold; }
+  .btn-mail:hover { background: #004578; }
   .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 18px; }
   .card { background: #fff; padding: 12px 14px; border-radius: 6px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
   .card .lbl { font-size: 12px; color: #666; margin-bottom: 4px; }
@@ -58,7 +60,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <div class="box">
     <h2 id="sTitle">Worker Service</h2>
     <table>
-      <thead><tr><th>URL</th><th>Trạng thái</th><th>Đang quét</th><th>Hàng đợi / Đã quét</th></tr></thead>
+      <thead><tr><th>URL</th><th>Trạng thái</th><th>Đang quét</th><th>Hàng đợi / Đã quét</th><th>Thao tác</th></tr></thead>
       <tbody id="sBody"></tbody>
     </table>
   </div>
@@ -79,18 +81,24 @@ function stateClass(st) {
   if (st.indexOf('LƯU LƯỢNG') >= 0) return 'st-warn';
   return 'st-err';
 }
-function renderRows(tbodyId, rows) {
+function renderRows(tbodyId, rows, withMailAction = false) {
   const tb = document.getElementById(tbodyId);
+  const cols = withMailAction ? 5 : 4;
   if (!rows || rows.length === 0) {
-    tb.innerHTML = '<tr><td colspan="4" style="color:#888">Chưa có worker</td></tr>';
+    tb.innerHTML = '<tr><td colspan="' + cols + '" style="color:#888">Chưa có worker</td></tr>';
     return;
   }
-  tb.innerHTML = rows.map(r => (
-    '<tr><td>' + r.url + '</td>' +
-    '<td class="' + stateClass(r.state) + '">' + r.state + '</td>' +
-    '<td>' + r.active_threads + '</td>' +
-    '<td>' + r.total_accounts + '</td></tr>'
-  )).join('');
+  tb.innerHTML = rows.map(r => {
+    const cleanUrl = String(r.url || '').replace(/\\/+$/, '');
+    const actionCell = withMailAction
+      ? '<td><a class="btn-mail" href="' + cleanUrl + '/mail" target="_blank" rel="noopener">Mở mail</a></td>'
+      : '';
+    return '<tr><td>' + cleanUrl + '</td>' +
+      '<td class="' + stateClass(r.state) + '">' + r.state + '</td>' +
+      '<td>' + r.active_threads + '</td>' +
+      '<td>' + r.total_accounts + '</td>' +
+      actionCell + '</tr>';
+  }).join('');
 }
 function applyData(d) {
   const st = d.stats || {};
@@ -102,9 +110,9 @@ function applyData(d) {
   document.getElementById('wTitle').textContent = 'Worker Check: ' + (d.online_workers || 0) + '/' + (d.total_workers || 0) + ' Online';
   document.getElementById('sTitle').textContent = 'Worker Service: ' + (d.online_services || 0) + '/' + (d.total_services || 0) + ' Online';
   document.getElementById('pTitle').textContent = 'Proxy Server: ' + (d.online_proxies || 0) + '/' + (d.total_proxies || 0) + ' Online';
-  renderRows('wBody', d.workers || []);
-  renderRows('sBody', d.services || []);
-  renderRows('pBody', d.proxy_servers || []);
+  renderRows('wBody', d.workers || [], false);
+  renderRows('sBody', d.services || [], true);
+  renderRows('pBody', d.proxy_servers || [], false);
   document.getElementById('updated').textContent = 'Cập nhật lúc: ' + new Date().toLocaleTimeString();
 }
 async function loadStatus() {

@@ -113,7 +113,7 @@ class DockerManagerLedger:
             return em
         return k or em
 
-    def enqueue_accounts(self, accounts: List[str]) -> int:
+    def enqueue_accounts(self, accounts: List[str], *, force_requeue: bool = False) -> int:
         added = 0
         with self._lock:
             for acc in accounts:
@@ -122,6 +122,15 @@ class DockerManagerLedger:
                 if not key:
                     continue
                 if key in self.entries:
+                    status = self.entries[key].get("status")
+                    if status != "done" and not (force_requeue and status == "dispatched"):
+                        continue
+                    self.entries[key]["account"] = clean
+                    self.entries[key]["status"] = "pending"
+                    self.entries[key]["worker"] = ""
+                    self.entries[key]["dispatched_at"] = 0.0
+                    self._outbox_emails.discard(key)
+                    added += 1
                     continue
                 self.entries[key] = {
                     "account": clean,
@@ -133,6 +142,25 @@ class DockerManagerLedger:
             if added:
                 self._save_ledger()
         return added
+
+    def requeue_unreturned(self) -> int:
+        """Đưa lại toàn bộ tài khoản chưa xong trên manager về pending."""
+        changed = False
+        total_unreturned = 0
+        with self._lock:
+            for entry in self.entries.values():
+                status = entry.get("status")
+                if status == "done":
+                    continue
+                total_unreturned += 1
+                if status != "pending" or entry.get("worker"):
+                    entry["status"] = "pending"
+                    entry["worker"] = ""
+                    entry["dispatched_at"] = 0.0
+                    changed = True
+            if changed:
+                self._save_ledger()
+        return total_unreturned
 
     def get_pending_accounts(self) -> List[str]:
         with self._lock:

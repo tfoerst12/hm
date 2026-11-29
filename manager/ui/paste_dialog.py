@@ -2,12 +2,13 @@
 
 from datetime import datetime
 import os
-from typing import Optional
+from typing import List, Optional
 
 from PyQt5.QtCore import QThread, pyqtSignal
 from PyQt5.QtGui import QFont
 from PyQt5.QtWidgets import (
     QApplication,
+    QCheckBox,
     QDialog,
     QHBoxLayout,
     QLabel,
@@ -18,7 +19,20 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
 )
 
+from job_ledger import RECHECK_CATEGORY_FILES
 from ui.url_dialog import UrlEditorDialog
+
+
+def _dispatch_accounts_to_manager(accounts: List[str], orchestrator, progress_signal) -> int:
+    if not accounts:
+        return 0
+    progress_signal.emit(f"Đang gửi {len(accounts)} tài khoản lên Docker Manager...")
+    sent_count = orchestrator.enqueue_accounts(accounts)
+    if sent_count <= 0:
+        progress_signal.emit("Đang đánh thức Docker Manager để gửi lại...")
+        orchestrator.wake_all_workers(timeout=25.0)
+        sent_count = orchestrator.dispatch_evenly()
+    return sent_count
 
 
 class FilterDispatchWorker(QThread):
@@ -52,20 +66,58 @@ class FilterDispatchWorker(QThread):
                 with open(rac_path, "w", encoding="utf-8") as f:
                     f.write("\n".join(merged) + "\n")
 
-            sent_count = 0
-            if check_accounts:
-                self.progress_signal.emit(f"Đang gửi {len(check_accounts)} tài khoản lên Docker Manager...")
-                sent_count = self.orchestrator.enqueue_accounts(check_accounts)
-                if sent_count <= 0:
-                    self.progress_signal.emit("Đang đánh thức Docker Manager để gửi lại...")
-                    self.orchestrator.wake_all_workers(timeout=25.0)
-                    sent_count = self.orchestrator.dispatch_evenly()
-
+            sent_count = _dispatch_accounts_to_manager(check_accounts, self.orchestrator, self.progress_signal)
             if check_accounts and sent_count <= 0:
                 msg = f"Hợp lệ: {valid_cnt} | Rác: {rac_cnt} | Trùng: {dup_cnt} | Chờ kết nối Docker Manager"
             else:
                 msg = f"Hợp lệ: {valid_cnt} | Rác: {rac_cnt} | Trùng: {dup_cnt} | Đã gửi check: {sent_count}"
             self.finished_signal.emit(True, msg)
+        except Exception as exc:
+            self.finished_signal.emit(False, f"Lỗi xử lý: {exc}")
+
+
+class RecheckWorker(QThread):
+    finished_signal = pyqtSignal(bool, str)
+    progress_signal = pyqtSignal(str)
+
+    def __init__(self, categories: List[str], orchestrator):
+        super().__init__()
+        self.categories = list(categories)
+        self.orchestrator = orchestrator
+
+    def run(self) -> None:
+        try:
+            self.progress_signal.emit("Đang gom tài khoản check lại...")
+            accounts = self.orchestrator.ledger.collect_recheck_accounts(self.categories, remove_from_files=True)
+            if not accounts:
+                self.finished_signal.emit(False, "Không có tài khoản cần check lại.")
+                return
+            sent_count = _dispatch_accounts_to_manager(accounts, self.orchestrator, self.progress_signal)
+            if sent_count <= 0:
+                msg = f"Đã đưa {len(accounts)} tài khoản vào hàng chờ Docker Manager"
+            else:
+                msg = f"Đã gửi check lại: {sent_count} tài khoản"
+            self.finished_signal.emit(True, msg)
+        except Exception as exc:
+            self.finished_signal.emit(False, f"Lỗi xử lý: {exc}")
+
+
+class ResendUnreturnedWorker(QThread):
+    finished_signal = pyqtSignal(bool, str)
+    progress_signal = pyqtSignal(str)
+
+    def __init__(self, orchestrator):
+        super().__init__()
+        self.orchestrator = orchestrator
+
+    def run(self) -> None:
+        try:
+            self.progress_signal.emit("Đang gửi lại tài khoản chưa có kết quả...")
+            count = self.orchestrator.resend_unreturned_accounts()
+            if count <= 0:
+                self.finished_signal.emit(False, "Không có tài khoản chưa nhận kết quả.")
+                return
+            self.finished_signal.emit(True, f"Đã gửi lại: {count} tài khoản")
         except Exception as exc:
             self.finished_signal.emit(False, f"Lỗi xử lý: {exc}")
 
@@ -76,7 +128,8 @@ class PasteDataDialog(QDialog):
         self.mail_filter = mail_filter
         self.orchestrator = orchestrator
         self.output_dir = output_dir
-        self.worker: Optional[FilterDispatchWorker] = None
+        self.worker: Optional[QThread] = None
+        self.recheck_checks: dict[str, QCheckBox] = {}
         self.url_dialog = UrlEditorDialog(self.orchestrator, self)
         self._init_ui()
 
@@ -85,7 +138,7 @@ class PasteDataDialog(QDialog):
 
     def _init_ui(self) -> None:
         self.setWindowTitle("Nhập dữ liệu kiểm tra")
-        self.resize(640, 460)
+        self.resize(680, 500)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 14, 14, 14)
@@ -110,6 +163,23 @@ class PasteDataDialog(QDialog):
         self.text_edit.textChanged.connect(self._on_text_changed)
         layout.addWidget(self.text_edit)
 
+        recheck_row = QHBoxLayout()
+        recheck_row.setSpacing(12)
+        lbl_recheck = QLabel("Check lại:")
+        lbl_recheck.setStyleSheet("font-weight: bold;")
+        recheck_row.addWidget(lbl_recheck)
+        for cat_id, _fname, label_txt in RECHECK_CATEGORY_FILES:
+            chk = QCheckBox(label_txt)
+            chk.setChecked(True)
+            self.recheck_checks[cat_id] = chk
+            recheck_row.addWidget(chk)
+        recheck_row.addStretch()
+        self.btn_recheck = QPushButton("Check lại")
+        self.btn_recheck.setStyleSheet("background-color: #d97706; color: white; font-weight: bold; padding: 5px 12px;")
+        self.btn_recheck.clicked.connect(self._on_recheck)
+        recheck_row.addWidget(self.btn_recheck)
+        layout.addLayout(recheck_row)
+
         status_row = QHBoxLayout()
         self.lbl_count = QLabel("Số dòng: 0")
         self.lbl_progress = QLabel("Sẵn sàng")
@@ -131,6 +201,9 @@ class PasteDataDialog(QDialog):
         self.btn_clear.clicked.connect(self._on_clear)
         self.btn_close = QPushButton("Đóng")
         self.btn_close.clicked.connect(self.hide)
+        self.btn_resend = QPushButton("Gửi lại chưa xong")
+        self.btn_resend.setStyleSheet("background-color: #475569; color: white; font-weight: bold; padding: 6px 12px;")
+        self.btn_resend.clicked.connect(self._on_resend_unreturned)
         self.btn_start = QPushButton("Bắt đầu check")
         self.btn_start.setStyleSheet("background-color: #0066cc; color: white; font-weight: bold; padding: 6px 16px;")
         self.btn_start.clicked.connect(self._on_start)
@@ -138,6 +211,7 @@ class PasteDataDialog(QDialog):
         btn_row.addWidget(self.btn_paste)
         btn_row.addWidget(self.btn_clear)
         btn_row.addStretch()
+        btn_row.addWidget(self.btn_resend)
         btn_row.addWidget(self.btn_close)
         btn_row.addWidget(self.btn_start)
         layout.addLayout(btn_row)
@@ -184,9 +258,41 @@ class PasteDataDialog(QDialog):
             self.lbl_progress.setStyleSheet("color: #cc0000; font-weight: bold;")
             QMessageBox.critical(self, "Lỗi", msg)
 
+    def _on_recheck(self) -> None:
+        selected = [cid for cid, chk in self.recheck_checks.items() if chk.isChecked()]
+        if not selected:
+            QMessageBox.warning(self, "Thông báo", "Vui lòng chọn ít nhất 1 loại cần check lại.")
+            return
+        self._set_busy(True)
+        self.worker = RecheckWorker(selected, self.orchestrator)
+        self.worker.progress_signal.connect(self.lbl_progress.setText)
+        self.worker.finished_signal.connect(self._on_recheck_finished)
+        self.worker.start()
+
+    def _on_recheck_finished(self, ok: bool, msg: str) -> None:
+        self._set_busy(False)
+        self.lbl_progress.setText(msg)
+        if ok:
+            self.lbl_progress.setStyleSheet("color: #009933; font-weight: bold;")
+            QMessageBox.information(self, "Thành công", msg)
+        else:
+            self.lbl_progress.setStyleSheet("color: #d97706; font-weight: bold;")
+            QMessageBox.warning(self, "Thông báo", msg)
+
+    def _on_resend_unreturned(self) -> None:
+        self._set_busy(True)
+        self.worker = ResendUnreturnedWorker(self.orchestrator)
+        self.worker.progress_signal.connect(self.lbl_progress.setText)
+        self.worker.finished_signal.connect(self._on_recheck_finished)
+        self.worker.start()
+
     def _set_busy(self, busy: bool) -> None:
         self.btn_start.setEnabled(not busy)
         self.btn_paste.setEnabled(not busy)
         self.btn_clear.setEnabled(not busy)
+        self.btn_recheck.setEnabled(not busy)
+        self.btn_resend.setEnabled(not busy)
+        for chk in self.recheck_checks.values():
+            chk.setEnabled(not busy)
         self.text_edit.setReadOnly(busy)
         self.progress_bar.setVisible(busy)

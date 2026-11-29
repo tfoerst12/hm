@@ -10,9 +10,10 @@ import urllib.parse
 import requests
 
 try:
-    from curl_cffi import requests as _cf_requests
+    from curl_cffi import requests as _cf_requests, CurlHttpVersion as _CurlHttpVersion
 except ImportError:
     _cf_requests = None
+    _CurlHttpVersion = None
 
 from .browser import (
     get_payment_methods,
@@ -257,13 +258,21 @@ def _create_ms_headers(
     return headers
 
 
-def _create_login_session(proxy_config: dict[str, str] | None, profile: dict[str, str]):
-    """Tao session TLS Firefox/Gecko (curl_cffi) dong bo voi User-Agent Thunderbird."""
+def _create_login_session(
+    proxy_config: dict[str, str] | None,
+    profile: dict[str, str],
+    *,
+    force_requests: bool = False,
+):
+    """Tao session TLS Firefox/Gecko (curl_cffi HTTP/1.1 khi qua proxy) va fallback requests OpenSSL khi can."""
     session = None
-    if _cf_requests is not None:
+    if _cf_requests is not None and not force_requests:
+        extra_kw = {}
+        if proxy_config and _CurlHttpVersion is not None:
+            extra_kw["http_version"] = _CurlHttpVersion.V1_1
         for imp in (profile.get("impersonate", "firefox135"), "firefox"):
             try:
-                session = _cf_requests.Session(impersonate=imp)
+                session = _cf_requests.Session(impersonate=imp, **extra_kw)
                 session.trust_env = False
                 break
             except Exception:
@@ -317,17 +326,24 @@ def _is_retryable_network_error(message: str | None) -> bool:
         "proxy connect aborted",
         "empty reply from server",
         "recv failure",
+        "boringssl",
+        "ssl_connect",
+        "ssl_error_syscall",
+        "wrong_version_number",
+        "connection closed abruptly",
+        "connect tunnel failed",
     )
     return any(token in lower_text for token in tokens)
 
 
-def _compute_proxy_attempt_timeout(timeout: int, proxy_enabled: bool, attempt_count: int) -> int:
+def _compute_proxy_attempt_timeout(timeout: int, proxy_enabled: bool, attempt_count: int, retry_num: int = 0) -> int:
     base_timeout = max(5, int(timeout))
     if not proxy_enabled:
         return base_timeout
-    if attempt_count <= 1:
-        return base_timeout
-    return max(8, min(base_timeout, 15))
+    target = max(18, min(base_timeout + 5, 22))
+    if retry_num >= 2:
+        target = max(target, 24)
+    return min(target, 25)
 
 
 _SHARED_PROXY_CLIENT = None
@@ -400,6 +416,8 @@ def _rotate_login_proxy(
 ) -> bool:
     """Tra proxy cu kem rotate=True va cap slot/IP moi cho lan thu ke tiep."""
     if proxy_client is not None and lease_holder is not None:
+        if current_proxy and hasattr(proxy_client, "mark_proxy_bad"):
+            proxy_client.mark_proxy_bad(current_proxy)
         proxy_client.release_direct_lease(lease_holder[0], rotate=True)
         new_lease = proxy_client.lease_direct_proxy()
         if new_lease is None:
@@ -459,6 +477,7 @@ def authenticate_with_retry(
     help_us_retries = 0
     max_network_retries = max(total_attempts, 4)
     network_retries = 0
+    force_requests_tls = False
     idx = 0
 
     while True:
@@ -475,8 +494,8 @@ def authenticate_with_retry(
             break
 
         profile = _pick_browser_profile()
-        session = _create_login_session(proxy_config, profile)
-        attempt_timeout = _compute_proxy_attempt_timeout(timeout, proxy_enabled, total_attempts)
+        session = _create_login_session(proxy_config, profile, force_requests=force_requests_tls)
+        attempt_timeout = _compute_proxy_attempt_timeout(timeout, proxy_enabled, total_attempts, retry_num=network_retries)
 
         try:
             status, message, tokens = request_login_and_token(
@@ -522,9 +541,17 @@ def authenticate_with_retry(
         if not should_retry:
             break
         network_retries += 1
+        msg_low = str(message or "").lower()
+        if network_retries >= 2 or any(
+            k in msg_low for k in ("curl: (35)", "wrong_version_number", "boringssl", "ssl_error_syscall", "curl: (56)")
+        ):
+            force_requests_tls = True
         if not _rotate_login_proxy(proxy_client, lease_holder, base_attempts, idx, total_attempts, proxy):
             break
-        time.sleep(0.5)
+        if "407" in msg_low or "429" in msg_low:
+            time.sleep(random.uniform(0.8, 1.4))
+        else:
+            time.sleep(0.5)
         idx += 1
 
     return final_session, last_status, last_message, last_tokens, last_proxy
