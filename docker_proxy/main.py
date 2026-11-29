@@ -162,22 +162,32 @@ class DockerProxyHandler(BaseHTTPRequestHandler):
                     },
                 )
                 return
-            leased = pool.lease_proxies(count=count, worker_id=worker_id)
             u, p = pool.get_credentials()
+            if not (u and p):
+                req_u = str(body.get("nord_username", "") or "").strip()
+                req_p = str(body.get("nord_password", "") or "").strip()
+                if req_u and req_p:
+                    pool.set_nord_credentials(req_u, req_p)
+                    u, p = pool.get_credentials()
+            leased = pool.lease_proxies(count=count, worker_id=worker_id)
             public_host = os.environ.get("PUBLIC_PROXY_HOST", "").strip()
+            usable_leased = []
             for item in leased:
                 if u and p and item.get("proxy_hostname"):
                     item["proxy_url"] = f"https://{u}:{p}@{item['proxy_hostname']}:{item['proxy_port']}"
+                    usable_leased.append(item)
                 elif public_host and item.get("local_port"):
                     item["proxy_url"] = f"http://{public_host}:{item['local_port']}"
+                    usable_leased.append(item)
             self._send_json(
                 HTTPStatus.OK,
                 {
                     "success": True,
                     "mode": "vpn",
-                    "proxies": leased,
+                    "proxies": usable_leased,
                     "nord_username": u,
                     "nord_password": p,
+                    "error": "" if usable_leased else ("missing_nord_credentials" if not (u and p) else pool.last_error),
                 },
             )
         elif path in ("/release_proxy", "/mark_used"):

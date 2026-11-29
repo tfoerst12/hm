@@ -8,15 +8,21 @@ Quan ly kho 100 proxy NordVPN US cho moi server docker_proxy:
 from __future__ import annotations
 
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import os
 import random
 import threading
 import time
-from typing import Any, Deque, Dict, List, Optional, Set
+from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 import urllib.error
 import urllib.request
+
+try:
+    from proxy_probe import probe_nord_proxy_node
+except ImportError:
+    from docker_proxy.proxy_probe import probe_nord_proxy_node
 
 logger = logging.getLogger("DockerProxyPool")
 
@@ -147,12 +153,14 @@ class NordProxyPool:
                 "city": "",
                 "leased_by": "",
                 "leased_at": 0.0,
+                "active_leases": 0,
                 "use_count": 0,
             }
             for i in range(self.slot_count)
         ]
         self._lease_cursor = 0
         self._batch_created_at = 0.0
+        self._batch_filling = False
         self._catalog: List[Dict[str, Any]] = []
         self._catalog_cursor = 0
         self._catalog_fetched_at = 0.0
@@ -376,14 +384,107 @@ class NordProxyPool:
                 logger.warning("Loi goi NordVPN API: %s -> tam hoan %.0fs.", exc, wait_s)
                 return bool(self._catalog)
 
+    def _probe_node(
+        self,
+        host: str,
+        port: int,
+        username: str = "",
+        password: str = "",
+        timeout: float = 3.5,
+    ) -> Tuple[bool, str]:
+        return probe_nord_proxy_node(host, port, username=username, password=password, timeout=timeout)
+
     def _assign_empty_slots_locked(self) -> int:
+        if self._batch_filling or not self._catalog:
+            return 0
+        empty_slots = [s for s in self.slots if s["status"] == "empty" or not s.get("proxy_hostname")]
+        if not empty_slots:
+            return 0
+
+        self._batch_filling = True
         filled = 0
-        for slot in self.slots:
-            if slot["status"] == "empty" or not slot.get("proxy_hostname"):
-                node = self._pop_fresh_node_locked()
-                if node is not None and self._assign_node(slot, node):
-                    filled += 1
-        return filled
+        tried_hosts: Set[str] = set()
+        fallback_nodes: List[Dict[str, Any]] = []
+        auth_407_count = 0
+        probed_total = 0
+
+        try:
+            u, p = self.get_credentials()
+            max_rounds = 2
+            for round_idx in range(max_rounds):
+                need_slots = [s for s in self.slots if s["status"] == "empty" or not s.get("proxy_hostname")]
+                if not need_slots:
+                    break
+                want_count = min(len(self._catalog), max(len(need_slots) + 15, int(len(need_slots) * 1.6)))
+                candidates: List[Dict[str, Any]] = []
+                for _c in range(want_count):
+                    node = self._pop_fresh_node_locked()
+                    if node is None:
+                        break
+                    h = str(node.get("proxy_hostname", "")).strip().lower()
+                    if not h or h in tried_hosts:
+                        continue
+                    tried_hosts.add(h)
+                    candidates.append(node)
+                if not candidates:
+                    break
+
+                probe_timeout = 2.0 if round_idx == 0 else 2.3
+                # Nha lock trong luc probe mang song song de khong chan /status hoac /lease_proxies
+                self._lock.release()
+                try:
+                    def _check_one(cand: Dict[str, Any]) -> Tuple[Dict[str, Any], bool, str]:
+                        ok, reason = self._probe_node(
+                            str(cand.get("proxy_hostname", "")),
+                            int(cand.get("proxy_port", 89) or 89),
+                            username=u,
+                            password=p,
+                            timeout=probe_timeout,
+                        )
+                        return cand, ok, reason
+
+                    workers = max(1, min(20, len(candidates)))
+                    with ThreadPoolExecutor(max_workers=workers) as ex:
+                        results = list(ex.map(_check_one, candidates))
+                finally:
+                    self._lock.acquire()
+
+                verified: List[Dict[str, Any]] = []
+                for cand, ok, reason in results:
+                    probed_total += 1
+                    if ok:
+                        verified.append(cand)
+                    else:
+                        if reason == "auth_407":
+                            auth_407_count += 1
+                            fallback_nodes.append(cand)
+                        self._record_used_ip(cand.get("station_ip", ""), cand.get("proxy_hostname", ""))
+
+                for slot in self.slots:
+                    if not verified:
+                        break
+                    if slot["status"] == "empty" or not slot.get("proxy_hostname"):
+                        node = verified.pop(0)
+                        if self._assign_node(slot, node):
+                            filled += 1
+
+                if auth_407_count > 0 and auth_407_count >= max(1, probed_total // 2):
+                    break
+
+            if u and p and probed_total > 0 and auth_407_count == probed_total:
+                self.last_error = "NordVPN tra ve HTTP 407 (sai hoac het han credentials)"
+                logger.warning("Tat ca %d node NordVPN tra ve 407 Proxy Auth Failed!", probed_total)
+                for slot in self.slots:
+                    if not fallback_nodes:
+                        break
+                    if slot["status"] == "empty" or not slot.get("proxy_hostname"):
+                        if self._assign_node(slot, fallback_nodes.pop(0)):
+                            filled += 1
+            elif filled > 0:
+                self.last_error = ""
+            return filled
+        finally:
+            self._batch_filling = False
 
     def _fill_reserve_and_slots(self) -> None:
         self._refresh_catalog_from_api(force=False)
@@ -406,6 +507,7 @@ class NordProxyPool:
         slot["status"] = "ready"
         slot["leased_by"] = ""
         slot["leased_at"] = 0.0
+        slot["active_leases"] = 0
         if self._on_slot_updated_cb:
             try:
                 self._on_slot_updated_cb(sid, slot)
@@ -463,6 +565,7 @@ class NordProxyPool:
             slot["station_ip"] = ""
             slot["leased_by"] = ""
             slot["leased_at"] = 0.0
+            slot["active_leases"] = 0
             slot["status"] = "empty"
 
         filled = self._assign_empty_slots_locked()
@@ -506,17 +609,31 @@ class NordProxyPool:
                 slot["status"] = "ready" if slot.get("proxy_hostname") else "empty"
                 slot["leased_by"] = ""
                 slot["leased_at"] = 0.0
+                slot["active_leases"] = 0
                 reclaimed += 1
         return reclaimed
 
+    @staticmethod
+    def _build_lease_payload(slot: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "slot_id": slot["slot_id"],
+            "local_port": slot["local_port"],
+            "proxy_hostname": slot["proxy_hostname"],
+            "proxy_port": slot["proxy_port"],
+            "station_ip": slot["station_ip"],
+            "country": slot["country"],
+            "city": slot["city"],
+        }
+
     def lease_proxies(self, count: int = 3, worker_id: str = "") -> List[Dict[str, Any]]:
-        """Cap lan luot `count` proxy trong lo 50 IP co dinh theo thu tu vong tron."""
+        """Cap lan luot `count` proxy trong lo 50 IP co dinh; tu dong chia se slot it tai khi vuot 50 luong dong thoi."""
         need = max(1, min(int(count or 1), self.slot_count))
         with self._lock:
             self._reclaim_expired_locked()
             self._maybe_rotate_batch_by_time_locked()
 
             leased: List[Dict[str, Any]] = []
+            picked_ids: Set[int] = set()
             now = time.time()
             n = len(self.slots)
             checked = 0
@@ -530,18 +647,39 @@ class NordProxyPool:
                     slot["status"] = "leased"
                     slot["leased_by"] = str(worker_id or "")
                     slot["leased_at"] = now
+                    slot["active_leases"] = int(slot.get("active_leases", 0) or 0) + 1
                     slot["use_count"] += 1
                     self._lease_cursor = idx
                     self.total_leases += 1
-                    leased.append({
-                        "slot_id": slot["slot_id"],
-                        "local_port": slot["local_port"],
-                        "proxy_hostname": slot["proxy_hostname"],
-                        "proxy_port": slot["proxy_port"],
-                        "station_ip": slot["station_ip"],
-                        "country": slot["country"],
-                        "city": slot["city"],
-                    })
+                    picked_ids.add(slot["slot_id"])
+                    leased.append(self._build_lease_payload(slot))
+
+            # Neu toan bo 50 slot dang ban dong thoi (nhieu worker x nhieu luong), chia se slot it active nhat thay vi tra rong gay NoLiveProxy
+            if len(leased) < need:
+                shared_candidates = [
+                    s for s in self.slots
+                    if s.get("proxy_hostname") and s["slot_id"] not in picked_ids
+                ]
+                shared_candidates.sort(
+                    key=lambda s: (
+                        int(s.get("active_leases", 0) or 0),
+                        int(s.get("use_count", 0) or 0),
+                        float(s.get("leased_at", 0.0) or 0.0),
+                        int(s["slot_id"]),
+                    )
+                )
+                for slot in shared_candidates:
+                    if len(leased) >= need:
+                        break
+                    slot["status"] = "leased"
+                    slot["leased_by"] = str(worker_id or "")
+                    slot["leased_at"] = now
+                    slot["active_leases"] = int(slot.get("active_leases", 0) or 0) + 1
+                    slot["use_count"] += 1
+                    self.total_leases += 1
+                    picked_ids.add(slot["slot_id"])
+                    leased.append(self._build_lease_payload(slot))
+
             return leased
 
     def release_proxies(self, slot_ids: List[int], rotate: bool = True) -> Dict[str, Any]:
@@ -557,9 +695,12 @@ class NordProxyPool:
                 if sid < 0 or sid >= len(self.slots):
                     continue
                 slot = self.slots[sid]
-                slot["status"] = "ready" if slot.get("proxy_hostname") else "empty"
-                slot["leased_by"] = ""
-                slot["leased_at"] = 0.0
+                remaining = max(0, int(slot.get("active_leases", 0) or 0) - 1)
+                slot["active_leases"] = remaining
+                if remaining == 0:
+                    slot["status"] = "ready" if slot.get("proxy_hostname") else "empty"
+                    slot["leased_by"] = ""
+                    slot["leased_at"] = 0.0
                 released_slots.append({
                     "slot_id": sid,
                     "station_ip": slot.get("station_ip", ""),
